@@ -44,7 +44,7 @@ docker compose -f docker/compose.yaml up -d --build
 Send a supported link to the bot and it will download the media when supported:
 
 - Instagram Reels
-- Instagram posts, including carousel posts
+- Instagram posts, including carousel posts, and Instagram share links resolving to enabled Reels or posts
 - TikTok videos and photo posts, including multi-image slideshows
 - Reddit hosted videos, images, image galleries, link-post previews, and text posts
 - X (formerly Twitter) posts, including text, photos, and video

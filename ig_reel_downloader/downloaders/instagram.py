@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import http.client
 import http.cookiejar
+import ipaddress
 import logging
 import re
 import shutil
+import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,11 +46,19 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 REEL_URL_PATTERN = re.compile(
-    r"(?P<url>https://www\.instagram\.com/reel/(?P<id>[a-zA-Z0-9_-]+))"
+    r"(?P<url>https://(?:www\.)?instagram\.com/reels?/(?!audio/)(?P<id>[a-zA-Z0-9_-]+))"
 )
 POST_URL_PATTERN = re.compile(
-    r"(?P<url>https://www\.instagram\.com/p/(?P<id>[a-zA-Z0-9_-]+)(?:/)?(?:\?[^\s#]*)?(?:#[^\s]*)?)(?=\s|$)"
+    r"(?P<url>https://(?:www\.)?instagram\.com/p/(?P<id>[a-zA-Z0-9_-]+)(?:/)?(?:\?[^\s#]*)?(?:#[^\s]*)?)(?=\s|$)"
 )
+SHARE_URL_PATTERN = re.compile(
+    r"(?<![a-zA-Z0-9_/@.:%?=&-])(?P<url>https://(?:www\.)?instagram\.com/share/(?:reel/|p/)?[a-zA-Z0-9_-]+/?(?:\?[^\s#]*)?(?:#[^\s]*)?)(?=\s|$)"
+)
+SHARE_PATH_PATTERN = re.compile(r"/share/(?:reel/|p/)?[a-zA-Z0-9_-]+/?")
+DESTINATION_PATH_PATTERN = re.compile(r"/(reels?|p)/([a-zA-Z0-9_-]+)/?")
+SHARE_MAX_REDIRECTS = 5
+SHARE_REQUEST_TIMEOUT = 5
+_SHARE_DNS_SLOTS = threading.BoundedSemaphore(4)
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 VIDEO_EXTENSIONS = {"m4v", "mov", "mp4", "webm"}
 
@@ -81,7 +93,9 @@ class InstagramReelDownloader:
                     downloader=self,
                     provider=self.provider,
                     link_type=self.media_kind,
-                    normalized_url=url,
+                    normalized_url=_normalize_instagram_url(
+                        "reel", ref.provider_item_id
+                    ).rstrip("/"),
                     local_ref=ref,
                 )
             )
@@ -311,6 +325,177 @@ class InstagramPostDownloader:
                     extra={"event_code": "provider.instagram.post_download_unexpected"},
                 )
             return MediaDownloadResult(media=None, failure_reason=failure_reason)
+
+
+def _resolve_public_address(host: str, port: int, timeout: float) -> tuple[Any, ...]:
+    # getaddrinfo has no socket timeout. Bound both the wait and the number of
+    # outstanding lookups, including lookups that outlive their caller.
+    if not _SHARE_DNS_SLOTS.acquire(blocking=False):
+        raise OSError("Instagram DNS lookup capacity exhausted")
+    completed = threading.Event()
+    results: list[tuple[Any, ...]] = []
+
+    def lookup() -> None:
+        try:
+            for address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+                try:
+                    ip = ipaddress.ip_address(address[4][0])
+                except ValueError:
+                    continue
+                if ip.is_global and not ip.is_multicast and not ip.is_reserved:
+                    results.append(address)
+                    break
+        except OSError:
+            pass
+        finally:
+            _SHARE_DNS_SLOTS.release()
+            completed.set()
+
+    try:
+        threading.Thread(target=lookup, daemon=True).start()
+    except RuntimeError as error:
+        _SHARE_DNS_SLOTS.release()
+        raise OSError("Unable to start Instagram DNS lookup") from error
+    if not completed.wait(timeout) or not results:
+        raise OSError("No public Instagram address available")
+    return results[0]
+
+
+class _PublicInstagramConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        family, socktype, proto, _, sockaddr = _resolve_public_address(
+            self.host, self.port, SHARE_REQUEST_TIMEOUT
+        )
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(sockaddr)
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+class _PublicInstagramHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: Any) -> Any:
+        return self.do_open(
+            _PublicInstagramConnection,
+            req,
+            context=self._context,
+            check_hostname=self._check_hostname,
+        )
+
+
+class _NoShareRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        return None
+
+
+def _trusted_instagram_url(url: str) -> urllib.parse.SplitResult | None:
+    if any(ord(char) <= 32 or ord(char) == 127 or char == "\\" for char in url):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme != "https" or parts.netloc.lower() not in {
+        "instagram.com",
+        "www.instagram.com",
+    }:
+        return None
+    return parts
+
+
+class InstagramShareDownloader:
+    provider = "instagram"
+    media_kind = "share"
+
+    def __init__(
+        self,
+        reel_downloader: InstagramReelDownloader | None,
+        post_downloader: InstagramPostDownloader | None,
+    ) -> None:
+        self.reel_downloader = reel_downloader
+        self.post_downloader = post_downloader
+
+    def extract_candidates(self, text: str) -> list[UrlCandidate]:
+        return [
+            UrlCandidate(
+                url=match.group("url"),
+                start=match.start("url"),
+                end=match.end("url"),
+                downloader=self,
+                provider=self.provider,
+                link_type=self.media_kind,
+            )
+            for match in SHARE_URL_PATTERN.finditer(text)
+        ]
+
+    def resolve(self, candidate: UrlCandidate) -> ResolveResult:
+        url = candidate.url
+        parts = _trusted_instagram_url(url)
+        if parts is None or SHARE_PATH_PATTERN.fullmatch(parts.path) is None:
+            return ResolveResult(request=None, failure_reason="unsupported")
+
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoShareRedirects(),
+            _PublicInstagramHTTPSHandler(),
+        )
+        for redirects in range(SHARE_MAX_REDIRECTS + 1):
+            parts = _trusted_instagram_url(url)
+            if parts is None:
+                return ResolveResult(request=None, failure_reason="unsupported")
+            destination = DESTINATION_PATH_PATTERN.fullmatch(parts.path)
+            if destination is not None:
+                kind, item_id = destination.groups()
+                if kind == "p":
+                    downloader = self.post_downloader
+                    normalized_url = _normalize_instagram_url("p", item_id)
+                else:
+                    if item_id == "audio":
+                        return ResolveResult(request=None, failure_reason="unsupported")
+                    downloader = self.reel_downloader
+                    normalized_url = _normalize_instagram_url("reel", item_id).rstrip("/")
+                if downloader is None:
+                    return ResolveResult(request=None, failure_reason="unsupported")
+                matches = downloader.extract_candidates(normalized_url)
+                if not matches:
+                    return ResolveResult(request=None, failure_reason="unsupported")
+                return downloader.resolve(matches[0])
+            if (
+                SHARE_PATH_PATTERN.fullmatch(parts.path) is None
+                or redirects == SHARE_MAX_REDIRECTS
+            ):
+                return ResolveResult(request=None, failure_reason="unsupported")
+            try:
+                with opener.open(url, timeout=SHARE_REQUEST_TIMEOUT):
+                    return ResolveResult(request=None, failure_reason="unsupported")
+            except urllib.error.HTTPError as error:
+                try:
+                    location = error.headers.get("Location")
+                    if (
+                        error.code not in {301, 302, 303, 307, 308}
+                        or not location
+                        or any(
+                            ord(char) <= 32 or ord(char) == 127 or char == "\\"
+                            for char in location
+                        )
+                    ):
+                        return ResolveResult(request=None, failure_reason="unsupported")
+                    url = urllib.parse.urljoin(url, location)
+                finally:
+                    error.close()
+            except (OSError, ValueError):
+                return ResolveResult(request=None, failure_reason="unknown")
+        return ResolveResult(request=None, failure_reason="unsupported")
+
+    def download(
+        self, request: ResolvedMediaRequest, context: DownloadContext
+    ) -> MediaDownloadResult:
+        return MediaDownloadResult(media=None, failure_reason="unsupported")
 
 
 def _instagram_metadata(info: Mapping[str, Any]) -> dict[str, Any]:

@@ -5,6 +5,7 @@ from pathlib import Path
 import dotenv
 
 import ig_reel_downloader
+from ig_reel_downloader.downloaders.instagram import InstagramShareDownloader
 
 dotenv.load_dotenv()
 
@@ -69,18 +70,26 @@ def _build_downloaders(
     cookie_filepath: Path,
 ) -> list[ig_reel_downloader.downloaders.Downloader]:
     downloaders: list[ig_reel_downloader.downloaders.Downloader] = []
-    if _get_bool_env("INSTAGRAM_REEL_DOWNLOADER_ENABLED", True):
-        downloaders.append(
-            ig_reel_downloader.downloaders.InstagramReelDownloader(
-                cookie_filepath=cookie_filepath
-            )
+    reel = (
+        ig_reel_downloader.downloaders.InstagramReelDownloader(
+            cookie_filepath=cookie_filepath
         )
-    if _get_bool_env("INSTAGRAM_POST_DOWNLOADER_ENABLED", True):
-        downloaders.append(
-            ig_reel_downloader.downloaders.InstagramPostDownloader(
-                cookie_filepath=cookie_filepath
-            )
+        if _get_bool_env("INSTAGRAM_REEL_DOWNLOADER_ENABLED", True)
+        else None
+    )
+    post = (
+        ig_reel_downloader.downloaders.InstagramPostDownloader(
+            cookie_filepath=cookie_filepath
         )
+        if _get_bool_env("INSTAGRAM_POST_DOWNLOADER_ENABLED", True)
+        else None
+    )
+    if reel is not None:
+        downloaders.append(reel)
+    if post is not None:
+        downloaders.append(post)
+    if reel is not None or post is not None:
+        downloaders.append(InstagramShareDownloader(reel, post))
     if _get_bool_env("TIKTOK_DOWNLOADER_ENABLED", True):
         downloaders.append(
             ig_reel_downloader.downloaders.TikTokDownloader(
