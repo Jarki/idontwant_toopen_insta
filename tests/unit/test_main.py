@@ -226,7 +226,9 @@ def test_build_downloaders_share_resolver_uses_only_enabled_instagram_kinds(
     monkeypatch.setenv("INSTAGRAM_POST_DOWNLOADER_ENABLED", post_enabled)
     downloaders = main_module._build_downloaders(Path("assets/cookies.txt"))
     share = next(
-        item for item in downloaders if item.__class__.__name__ == "InstagramShareDownloader"
+        item
+        for item in downloaders
+        if item.__class__.__name__ == "InstagramShareDownloader"
     )
     assert (share.reel_downloader is not None) == (reel_enabled == "true")
     assert (share.post_downloader is not None) == (post_enabled == "true")

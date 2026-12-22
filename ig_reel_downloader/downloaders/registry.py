@@ -78,6 +78,11 @@ class DownloaderRegistry:
         kept: list[_Candidate] = [ordered[0]] if ordered else []
         for candidate in ordered[1:]:
             if any(
+                _inside_share_query(existing.candidate, candidate.candidate)
+                for existing in kept
+            ):
+                continue
+            if any(
                 _overlaps(existing.candidate, candidate.candidate) for existing in kept
             ):
                 overlapping = [
@@ -91,6 +96,17 @@ class DownloaderRegistry:
                 raise ValueError(msg)
             kept.append(candidate)
         return kept
+
+
+def _inside_share_query(outer: UrlCandidate, inner: UrlCandidate) -> bool:
+    query_start = outer.url.find("?")
+    return (
+        outer.provider == "instagram"
+        and outer.link_type == "share"
+        and query_start != -1
+        and outer.start + query_start < inner.start
+        and inner.end <= outer.end
+    )
 
 
 def _overlaps(left: UrlCandidate, right: UrlCandidate) -> bool:

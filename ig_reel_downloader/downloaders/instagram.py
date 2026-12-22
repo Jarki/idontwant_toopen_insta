@@ -8,6 +8,7 @@ import re
 import shutil
 import socket
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -327,7 +328,9 @@ class InstagramPostDownloader:
             return MediaDownloadResult(media=None, failure_reason=failure_reason)
 
 
-def _resolve_public_address(host: str, port: int, timeout: float) -> tuple[Any, ...]:
+def _resolve_public_address(
+    host: str, port: int, timeout: float
+) -> list[tuple[Any, ...]]:
     # getaddrinfo has no socket timeout. Bound both the wait and the number of
     # outstanding lookups, including lookups that outlive their caller.
     if not _SHARE_DNS_SLOTS.acquire(blocking=False):
@@ -344,7 +347,6 @@ def _resolve_public_address(host: str, port: int, timeout: float) -> tuple[Any, 
                     continue
                 if ip.is_global and not ip.is_multicast and not ip.is_reserved:
                     results.append(address)
-                    break
         except OSError:
             pass
         finally:
@@ -358,22 +360,47 @@ def _resolve_public_address(host: str, port: int, timeout: float) -> tuple[Any, 
         raise OSError("Unable to start Instagram DNS lookup") from error
     if not completed.wait(timeout) or not results:
         raise OSError("No public Instagram address available")
-    return results[0]
+    return results
 
 
 class _PublicInstagramConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
-        family, socktype, proto, _, sockaddr = _resolve_public_address(
-            self.host, self.port, SHARE_REQUEST_TIMEOUT
+        timeout = (
+            min(self.timeout, SHARE_REQUEST_TIMEOUT)
+            if isinstance(self.timeout, (int, float))
+            else SHARE_REQUEST_TIMEOUT
         )
-        sock = socket.socket(family, socktype, proto)
-        try:
-            sock.settimeout(self.timeout)
-            sock.connect(sockaddr)
-            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
-        except BaseException:
-            sock.close()
-            raise
+        deadline = time.monotonic() + timeout
+        addresses = _resolve_public_address(self.host, self.port, timeout)
+        last_error: OSError | None = None
+        for family, socktype, proto, _, sockaddr in addresses:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Instagram connection timed out")
+            sock = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                sock.settimeout(remaining)
+                sock.connect(sockaddr)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Instagram connection timed out")
+                sock.settimeout(remaining)
+                sock = self._context.wrap_socket(  # type: ignore[attr-defined]
+                    sock, server_hostname=self.host
+                )
+                sock.settimeout(timeout)
+                self.sock = sock
+                return
+            except OSError as error:
+                last_error = error
+                if sock is not None:
+                    sock.close()
+            except BaseException:
+                if sock is not None:
+                    sock.close()
+                raise
+        raise last_error or OSError("No public Instagram address available")
 
 
 class _PublicInstagramHTTPSHandler(urllib.request.HTTPSHandler):
@@ -381,7 +408,7 @@ class _PublicInstagramHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(
             _PublicInstagramConnection,
             req,
-            context=self._context,
+            context=self._context,  # type: ignore[attr-defined]
         )
 
 
@@ -450,6 +477,7 @@ class InstagramShareDownloader:
             destination = DESTINATION_PATH_PATTERN.fullmatch(parts.path)
             if destination is not None:
                 kind, item_id = destination.groups()
+                downloader: InstagramPostDownloader | InstagramReelDownloader | None
                 if kind == "p":
                     downloader = self.post_downloader
                     normalized_url = _normalize_instagram_url("p", item_id)
@@ -457,7 +485,9 @@ class InstagramShareDownloader:
                     if item_id == "audio":
                         return ResolveResult(request=None, failure_reason="unsupported")
                     downloader = self.reel_downloader
-                    normalized_url = _normalize_instagram_url("reel", item_id).rstrip("/")
+                    normalized_url = _normalize_instagram_url("reel", item_id).rstrip(
+                        "/"
+                    )
                 if downloader is None:
                     return ResolveResult(request=None, failure_reason="unsupported")
                 matches = downloader.extract_candidates(normalized_url)
@@ -487,7 +517,7 @@ class InstagramShareDownloader:
                     url = urllib.parse.urljoin(url, location)
                 finally:
                     error.close()
-            except (OSError, ValueError):
+            except (OSError, ValueError, http.client.HTTPException):
                 return ResolveResult(request=None, failure_reason="unknown")
         return ResolveResult(request=None, failure_reason="unsupported")
 

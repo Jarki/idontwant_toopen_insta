@@ -1,3 +1,4 @@
+import http.client
 import socket
 import threading
 import urllib.error
@@ -71,7 +72,7 @@ def test_share_dns_rejects_non_public_addresses(
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
-        lambda *args, **kwargs: [
+        lambda *_args, **_kwargs: [
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 443))
         ],
     )
@@ -108,21 +109,113 @@ def test_share_connection_pins_public_dns_and_verifies_hostname(
     connection = instagram._PublicInstagramConnection("instagram.com", timeout=5)
     connection._context = FakeContext()  # type: ignore[assignment]
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(socket, "socket", lambda *args: FakeSocket())
+    monkeypatch.setattr(socket, "socket", lambda *_args: FakeSocket())
     connection.connect()
 
     assert ("connect", ("8.8.8.8", 443)) in calls
     assert ("tls", "instagram.com") in calls
-    assert len(
-        [call for call in calls if isinstance(call, tuple) and call[0] == "connect"]
-    ) == 1
+    assert (
+        len(
+            [call for call in calls if isinstance(call, tuple) and call[0] == "connect"]
+        )
+        == 1
+    )
+
+
+def test_share_connection_falls_back_only_to_public_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempted: list[object] = []
+    closed: list[object] = []
+    tls_hosts: list[str] = []
+    addresses = [
+        (
+            socket.AF_INET6,
+            socket.SOCK_STREAM,
+            6,
+            "",
+            ("2606:4700:4700::1111", 443, 0, 0),
+        ),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443)),
+    ]
+
+    class FakeSocket:
+        def __init__(self) -> None:
+            self.address: object = None
+
+        def settimeout(self, timeout: object) -> None:
+            pass
+
+        def connect(self, address: object) -> None:
+            self.address = address
+            attempted.append(address)
+            if len(attempted) == 1:
+                raise OSError("unreachable")
+
+        def close(self) -> None:
+            closed.append(self.address)
+
+    class FakeContext:
+        def wrap_socket(self, sock: object, server_hostname: str) -> object:
+            tls_hosts.append(server_hostname)
+            return sock
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: addresses)
+    monkeypatch.setattr(socket, "socket", lambda *_args: FakeSocket())
+    connection = instagram._PublicInstagramConnection("instagram.com", timeout=5)
+    connection._context = FakeContext()  # type: ignore[assignment]
+    connection.connect()
+
+    assert attempted == [addresses[0][4], addresses[2][4]]
+    assert closed == [addresses[0][4]]
+    assert tls_hosts == ["instagram.com"]
+
+
+def test_share_connection_uses_one_deadline_for_dns_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [0.0]
+    attempts: list[tuple[object, float]] = []
+    addresses = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443)),
+    ]
+
+    def resolve(host: str, port: int, timeout: float) -> list[tuple[object, ...]]:
+        assert timeout == 5
+        clock[0] += 2
+        return addresses
+
+    class FakeSocket:
+        timeout = 0.0
+
+        def settimeout(self, timeout: float) -> None:
+            self.timeout = timeout
+
+        def connect(self, address: object) -> None:
+            attempts.append((address, self.timeout))
+            clock[0] += 3
+            raise OSError("unreachable")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(instagram.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(instagram, "_resolve_public_address", resolve)
+    monkeypatch.setattr(socket, "socket", lambda *_args: FakeSocket())
+    connection = instagram._PublicInstagramConnection("instagram.com", timeout=5)
+
+    with pytest.raises(TimeoutError):
+        connection.connect()
+    assert attempts == [(addresses[0][4], 3)]
 
 
 def test_share_dns_timeout_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     unblock = threading.Event()
     finished = threading.Event()
 
-    def slow_dns(*args: object, **kwargs: object) -> list[tuple[object, ...]]:
+    def slow_dns(*args: object, **_kwargs: object) -> list[tuple[object, ...]]:
         try:
             unblock.wait()
             return []
@@ -195,11 +288,13 @@ def test_share_resolves_using_enabled_destination(
     candidate = downloader.extract_candidates(text)[0]
     result = downloader.resolve(candidate)
 
-    assert text[candidate.start:candidate.end] == candidate.url
+    assert text[candidate.start : candidate.end] == candidate.url
     assert candidate.local_ref is None
     assert result.request is not None
     assert result.request.downloader is (reel if kind == "reel" else post)
-    assert result.request.provider_item_ref == ProviderItemRef("instagram", kind, "ABC123")
+    assert result.request.provider_item_ref == ProviderItemRef(
+        "instagram", kind, "ABC123"
+    )
     assert result.request.normalized_url == normalized
     assert opener.calls == [(candidate.url, 5)]
     assert isinstance(handlers[0], urllib.request.ProxyHandler)
@@ -227,10 +322,12 @@ def test_share_rejects_untrusted_initial_url(
     downloader = InstagramShareDownloader(InstagramReelDownloader(), None)
     candidate = downloader.extract_candidates("https://instagram.com/share/token")[0]
     monkeypatch.setattr(
-        urllib.request, "build_opener", lambda *args: pytest.fail("unexpected request")
+        urllib.request, "build_opener", lambda *_args: pytest.fail("unexpected request")
     )
 
-    assert downloader.resolve(replace(candidate, url=url)).failure_reason == "unsupported"
+    assert (
+        downloader.resolve(replace(candidate, url=url)).failure_reason == "unsupported"
+    )
 
 
 @pytest.mark.parametrize(
@@ -249,7 +346,7 @@ def test_share_rejects_untrusted_redirect_without_following(
     monkeypatch: pytest.MonkeyPatch, location: str
 ) -> None:
     opener = _ShareOpener([location])
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: opener)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: opener)
     downloader = InstagramShareDownloader(InstagramReelDownloader(), None)
     candidate = downloader.extract_candidates("https://instagram.com/share/token")[0]
 
@@ -261,7 +358,7 @@ def test_share_follows_relative_redirects_and_limits_loops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     opener = _ShareOpener(["/share/next", "/p/ABC/"])
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: opener)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: opener)
     post = InstagramPostDownloader()
     downloader = InstagramShareDownloader(None, post)
     candidate = downloader.extract_candidates("https://instagram.com/share/token")[0]
@@ -275,14 +372,14 @@ def test_share_follows_relative_redirects_and_limits_loops(
     ]
 
     loop = _ShareOpener(["/share/token"] * 5)
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: loop)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: loop)
     assert downloader.resolve(candidate).failure_reason == "unsupported"
     assert len(loop.calls) == 5
 
 
 def test_share_rejects_disabled_destination(monkeypatch: pytest.MonkeyPatch) -> None:
     opener = _ShareOpener(["/p/ABC/"])
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: opener)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: opener)
     downloader = InstagramShareDownloader(InstagramReelDownloader(), None)
     candidate = downloader.extract_candidates("https://instagram.com/share/token")[0]
 
@@ -295,13 +392,15 @@ def test_share_rejects_disabled_destination(monkeypatch: pytest.MonkeyPatch) -> 
         TimeoutError("secret"),
         urllib.error.URLError("secret"),
         urllib.error.HTTPError("https://instagram.com", 500, "secret", {}, None),
+        http.client.BadStatusLine("secret"),
+        http.client.RemoteDisconnected("secret"),
     ],
 )
 def test_share_network_failures_do_not_log_secrets(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
 ) -> None:
     opener = _ShareOpener([error])
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: opener)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: opener)
     downloader = InstagramShareDownloader(InstagramReelDownloader(), None)
     candidate = downloader.extract_candidates(
         "https://instagram.com/share/token?igsh=secret"
@@ -402,9 +501,12 @@ def test_instagram_shared_direct_url_variants(
 
 
 def test_instagram_reel_audio_url_is_not_a_reel() -> None:
-    assert InstagramReelDownloader().extract_candidates(
-        "https://www.instagram.com/reels/audio/123/"
-    ) == []
+    assert (
+        InstagramReelDownloader().extract_candidates(
+            "https://www.instagram.com/reels/audio/123/"
+        )
+        == []
+    )
 
 
 def test_extract_candidates_rejects_non_reel_url() -> None:

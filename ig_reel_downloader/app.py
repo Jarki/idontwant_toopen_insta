@@ -1,6 +1,9 @@
 import asyncio
 import collections
+import concurrent.futures
+import contextvars
 import datetime
+import functools
 import logging
 
 from telegram import Update
@@ -15,7 +18,12 @@ from telegram.ext import (
 )
 
 from . import error_reporter, judgmental as judgmental_module
-from .downloaders import DownloaderRegistry, UrlCandidate
+from .downloaders import (
+    DownloaderRegistry,
+    ProviderItemRef,
+    ResolvedMediaRequest,
+    UrlCandidate,
+)
 from .media_fetch import MediaFetchResult, MediaFetchService
 from .renderers import RendererRegistry, UnsupportedMediaError
 from .repository import models
@@ -29,6 +37,11 @@ from .telegram_sender import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_TELEGRAM_MEDIA_WRITE_TIMEOUT = 120.0
+
+# Slow share resolution must not occupy the workers needed for downloads.
+_FETCH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=8, thread_name_prefix="media-fetch"
+)
 
 
 def _duration_summary(media: models.MediaItem) -> str:
@@ -106,16 +119,26 @@ class IgReelDownloaderApp:
 
     def _fetch_with_context(
         self,
-        candidate: UrlCandidate,
-        media_request_id: int,
+        candidates: list[UrlCandidate],
+        media_request_ids: list[int],
+        request: ResolvedMediaRequest,
+        deferred_errors: error_reporter.DeferredErrorSnapshots,
     ) -> MediaFetchResult:
-        with error_reporter.bind_context(
-            media_request_ids=(media_request_id,),
-            provider=candidate.provider,
-            media_kind=candidate.link_type,
-            stage="fetch",
+        with (
+            error_reporter.bind_context(
+                media_request_ids=tuple(media_request_ids),
+                provider=request.provider_item_ref.provider,
+                media_kind=request.provider_item_ref.media_kind,
+                stage="fetch",
+            ),
+            error_reporter.defer_error_snapshots(deferred_errors),
         ):
-            return self.fetch_service.fetch(candidate, media_request_id)
+            return self.fetch_service.fetch_resolved(
+                candidates[0],
+                media_request_ids[0],
+                request,
+                media_request_ids=tuple(media_request_ids),
+            )
 
     def _report_unexpected_once(
         self,
@@ -159,16 +182,148 @@ class IgReelDownloaderApp:
         self,
         candidates: list[UrlCandidate],
         media_request_ids: list[int],
+        early_resolutions: dict[int, ResolvedMediaRequest | MediaFetchResult],
     ) -> list[MediaFetchResult]:
-        tasks = [
-            asyncio.to_thread(self._fetch_with_context, candidate, request_id)
-            for candidate, request_id in zip(
-                candidates,
-                media_request_ids,
-                strict=True,
+        pending: dict[asyncio.Task[ResolvedMediaRequest | MediaFetchResult], int] = {}
+        ready = list(early_resolutions.items())
+        results: list[MediaFetchResult | None] = [None] * len(candidates)
+        groups: dict[ProviderItemRef, list[int]] = {}
+        requests: dict[ProviderItemRef, ResolvedMediaRequest] = {}
+        fetch_tasks: dict[ProviderItemRef, asyncio.Task[MediaFetchResult]] = {}
+        group_tasks: list[asyncio.Task[None]] = []
+        deferred_errors: dict[
+            ProviderItemRef, error_reporter.DeferredErrorSnapshots
+        ] = {}
+        resolution_errors: list[Exception] = []
+
+        def finish_snapshots() -> None:
+            for ref, deferred in deferred_errors.items():
+                deferred.finish(
+                    [media_request_ids[index] for index in sorted(groups[ref])]
+                )
+
+        async def fetch_group(ref: ProviderItemRef) -> MediaFetchResult:
+            indices = groups[ref]
+            context = contextvars.copy_context()
+            return await asyncio.get_running_loop().run_in_executor(
+                _FETCH_EXECUTOR,
+                functools.partial(
+                    context.run,
+                    self._fetch_with_context,
+                    [candidates[index] for index in indices],
+                    [media_request_ids[index] for index in indices],
+                    requests[ref],
+                    deferred_errors[ref],
+                ),
             )
-        ]
-        return list(await asyncio.gather(*tasks))
+
+        async def finish_group(ref: ProviderItemRef) -> None:
+            result = await fetch_tasks[ref]
+            indices = sorted(groups[ref])
+            for index in indices:
+                results[index] = result
+            context = contextvars.copy_context()
+            await asyncio.get_running_loop().run_in_executor(
+                _FETCH_EXECUTOR,
+                functools.partial(
+                    context.run,
+                    self.fetch_service.record_group_result,
+                    [candidates[index] for index in indices],
+                    [media_request_ids[index] for index in indices],
+                    requests[ref],
+                    result,
+                ),
+            )
+
+        try:
+            try:
+                for index, (candidate, request_id) in enumerate(
+                    zip(candidates, media_request_ids, strict=True)
+                ):
+                    if index not in early_resolutions:
+                        task = asyncio.create_task(
+                            asyncio.to_thread(
+                                self.fetch_service.resolve, candidate, request_id
+                            )
+                        )
+                        pending[task] = index
+
+                while pending or ready:
+                    if not ready:
+                        done, _ = await asyncio.wait(
+                            pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in sorted(done, key=pending.__getitem__):
+                            index = pending.pop(task)
+                            try:
+                                ready.append((index, task.result()))
+                            except Exception as exc:
+                                resolution_errors.append(exc)
+
+                    new_refs: list[ProviderItemRef] = []
+                    for index, resolution in ready:
+                        if isinstance(resolution, MediaFetchResult):
+                            results[index] = resolution
+                            continue
+                        ref = resolution.provider_item_ref
+                        if ref not in groups:
+                            groups[ref] = []
+                            requests[ref] = resolution
+                            deferred_errors[ref] = (
+                                error_reporter.DeferredErrorSnapshots()
+                            )
+                            new_refs.append(ref)
+                        groups[ref].append(index)
+                    ready = []
+
+                    for ref in new_refs:
+                        fetch_tasks[ref] = asyncio.create_task(fetch_group(ref))
+            except BaseException:
+                try:
+                    finish_snapshots()
+                except Exception:
+                    logger.exception("Failed to finalize deferred error snapshots")
+                raise
+
+            finish_snapshots()
+            for ref in fetch_tasks:
+                group_tasks.append(asyncio.create_task(finish_group(ref)))
+            outcomes = await asyncio.shield(
+                asyncio.gather(*group_tasks, return_exceptions=True)
+            )
+            if resolution_errors:
+                raise resolution_errors[0]
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+            assert all(result is not None for result in results)
+            return [result for result in results if result is not None]
+        except BaseException as original_error:
+
+            async def drain() -> None:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                # Fetch workers cannot be stopped once running. Drain them and
+                # persist their known groups before propagating the interruption.
+                for ref in list(fetch_tasks)[len(group_tasks) :]:
+                    group_tasks.append(asyncio.create_task(finish_group(ref)))
+                await asyncio.gather(*group_tasks, return_exceptions=True)
+
+            drain_task = asyncio.create_task(drain())
+            later_cancellation: asyncio.CancelledError | None = None
+            while not drain_task.done():
+                try:
+                    await asyncio.shield(drain_task)
+                except asyncio.CancelledError as exc:
+                    later_cancellation = exc
+            drain_task.result()
+            if later_cancellation is not None and not isinstance(
+                original_error, asyncio.CancelledError
+            ):
+                raise later_cancellation from original_error
+            raise
 
     async def _store_telegram_file_ids(
         self,
@@ -208,9 +363,10 @@ class IgReelDownloaderApp:
             request_ids_by_media_object,
         )
         delivered_request_ids = [
-            request_ids_by_media_object[id(result.media)].popleft()
+            request_id
             for result in render_results
             if result.sent
+            for request_id in request_ids_by_media_object[id(result.media)]
         ]
         delivered_context_ids = tuple(dict.fromkeys(delivered_request_ids))
         try:
@@ -483,7 +639,36 @@ class IgReelDownloaderApp:
         # Judgmental GIF chance — replace the download response with a GIF.
         judgmental_file_ids = await self._list_judgmental_file_ids()
         judgmental_options = judgmental_file_ids or self.judgmental_gifs
+        resolutions_by_index: dict[int, ResolvedMediaRequest | MediaFetchResult] = {}
         if judgmental_module.should_fire(self.judgmental_chance, judgmental_options):
+            # A message containing only shares needs at least one enabled
+            # destination before it can be replaced by a GIF.
+            if all(
+                candidate.provider == "instagram" and candidate.link_type == "share"
+                for candidate in candidates
+            ):
+                early_outcomes = await asyncio.gather(
+                    *(
+                        asyncio.to_thread(
+                            self.fetch_service.resolve, candidate, request_id
+                        )
+                        for candidate, request_id in zip(
+                            candidates, media_request_ids, strict=True
+                        )
+                    ),
+                    return_exceptions=True,
+                )
+                early_resolutions: list[ResolvedMediaRequest | MediaFetchResult] = []
+                for outcome in early_outcomes:
+                    if isinstance(outcome, BaseException):
+                        raise outcome
+                    early_resolutions.append(outcome)
+                resolutions_by_index = dict(enumerate(early_resolutions))
+                if not any(
+                    isinstance(resolution, ResolvedMediaRequest)
+                    for resolution in early_resolutions
+                ):
+                    return
             sent_judgmental_animation = await self._send_judgmental_animation(
                 update,
                 message.message_id,
@@ -500,7 +685,11 @@ class IgReelDownloaderApp:
             [f"{c.provider}:{c.link_type}" for c in candidates],
         )
 
-        fetch_results = await self._get_media_items(candidates, media_request_ids)
+        fetch_results = await self._get_media_items(
+            candidates,
+            media_request_ids,
+            resolutions_by_index,
+        )
         media_items: list[models.MediaItem] = []
         request_ids_by_media_object: dict[int, collections.deque[int]] = {}
         for request_id, result in zip(
@@ -509,11 +698,11 @@ class IgReelDownloaderApp:
             strict=True,
         ):
             if result.media is not None:
-                media_items.append(result.media)
-                request_ids_by_media_object.setdefault(
-                    id(result.media),
-                    collections.deque(),
-                ).append(request_id)
+                media_id = id(result.media)
+                if media_id not in request_ids_by_media_object:
+                    media_items.append(result.media)
+                    request_ids_by_media_object[media_id] = collections.deque()
+                request_ids_by_media_object[media_id].append(request_id)
 
         if not media_items:
             return

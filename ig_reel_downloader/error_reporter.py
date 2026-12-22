@@ -12,6 +12,7 @@ import re
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from types import TracebackType
@@ -360,6 +361,75 @@ class SnapshotWriter(Protocol):
     def __call__(self, snapshot: ErrorSnapshot) -> None: ...
 
 
+class DeferredErrorSnapshots:
+    """Hold bounded, sanitized snapshots until a media identity is fully resolved."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: list[
+            tuple[queue.Queue[ErrorSnapshot], threading.BoundedSemaphore, ErrorSnapshot]
+        ] = []
+        self._request_ids: tuple[int, ...] | None = None
+
+    def add(
+        self,
+        target: queue.Queue[ErrorSnapshot],
+        capacity: threading.BoundedSemaphore,
+        snapshot: ErrorSnapshot,
+    ) -> None:
+        with self._lock:
+            if self._request_ids is None:
+                self._pending.append((target, capacity, snapshot))
+            else:
+                target.put_nowait(
+                    dataclasses.replace(snapshot, media_request_ids=self._request_ids)
+                )
+
+    def flush_target(self, target: queue.Queue[ErrorSnapshot]) -> None:
+        with self._lock:
+            remaining = []
+            for queued_target, capacity, snapshot in self._pending:
+                if queued_target is not target:
+                    remaining.append((queued_target, capacity, snapshot))
+                    continue
+                try:
+                    queued_target.put_nowait(snapshot)
+                except Exception:
+                    capacity.release()
+            self._pending = remaining
+
+    def finish(self, media_request_ids: Sequence[int]) -> None:
+        ids = tuple(dict.fromkeys(value for value in media_request_ids if value > 0))[
+            :MAX_REQUEST_LINKS
+        ]
+        with self._lock:
+            if self._request_ids is not None:
+                return
+            self._request_ids = ids
+            for target, capacity, snapshot in self._pending:
+                try:
+                    target.put_nowait(
+                        dataclasses.replace(snapshot, media_request_ids=ids)
+                    )
+                except Exception:
+                    capacity.release()
+            self._pending.clear()
+
+
+_deferred_snapshots: contextvars.ContextVar[DeferredErrorSnapshots | None] = (
+    contextvars.ContextVar("deferred_error_snapshots", default=None)
+)
+
+
+@contextlib.contextmanager
+def defer_error_snapshots(deferred: DeferredErrorSnapshots) -> Iterator[None]:
+    token = _deferred_snapshots.set(deferred)
+    try:
+        yield
+    finally:
+        _deferred_snapshots.reset(token)
+
+
 class ErrorReporterHandler(logging.Handler):
     def __init__(
         self,
@@ -369,6 +439,9 @@ class ErrorReporterHandler(logging.Handler):
         super().__init__(logging.ERROR)
         self._target = target
         self._capacity = capacity
+        self._deferred_lock = threading.Lock()
+        self._deferred: weakref.WeakSet[DeferredErrorSnapshots] = weakref.WeakSet()
+        self._closing = False
 
     def emit(self, record: logging.LogRecord) -> None:
         if not self._capacity.acquire(blocking=False):
@@ -376,13 +449,29 @@ class ErrorReporterHandler(logging.Handler):
         inserted = False
         try:
             snapshot = snapshot_from_record(record)
-            self._target.put_nowait(snapshot)
+            deferred = _deferred_snapshots.get()
+            if deferred is None:
+                self._target.put_nowait(snapshot)
+            else:
+                with self._deferred_lock:
+                    if self._closing:
+                        self._target.put_nowait(snapshot)
+                    else:
+                        self._deferred.add(deferred)
+                        deferred.add(self._target, self._capacity, snapshot)
             inserted = True
         except Exception:
             pass
         finally:
             if not inserted:
                 self._capacity.release()
+
+    def flush_deferred(self) -> None:
+        with self._deferred_lock:
+            self._closing = True
+            deferred = list(self._deferred)
+        for snapshots in deferred:
+            snapshots.flush_target(self._target)
 
     def release_capacity(self) -> None:
         self._capacity.release()
@@ -501,6 +590,7 @@ class ErrorReporter:
         if isinstance(installed_logger, logging.Logger):
             installed_logger.removeHandler(self.handler)
             self._installed_logger = None
+        self.handler.flush_deferred()
         self._stopping.set()
         self._thread.join(max(0.0, min(timeout, SHUTDOWN_BUDGET_SECONDS)))
 

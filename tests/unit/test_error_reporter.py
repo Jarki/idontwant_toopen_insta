@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import queue
 import threading
 import time
 from types import SimpleNamespace
@@ -428,6 +429,70 @@ def test_context_is_immutable_bounded_and_copied_before_enqueue() -> None:
     assert target[0].provider == "instagram"
     assert target[0].component == "download"
     assert target[0].release == "abc"
+
+
+def test_deferred_snapshots_reserve_capacity_and_attach_final_request_ids() -> None:
+    target: queue.Queue[error_reporter.ErrorSnapshot] = queue.Queue(maxsize=1)
+    handler = error_reporter.ErrorReporterHandler(target, threading.BoundedSemaphore(1))
+    deferred = error_reporter.DeferredErrorSnapshots()
+
+    with (
+        error_reporter.defer_error_snapshots(deferred),
+        error_reporter.bind_context(media_request_ids=(10,)),
+    ):
+        handler.emit(_record(message="https://example.test/private"))
+        handler.emit(_record(message="dropped while capacity reserved"))
+        assert target.empty()
+        deferred.finish([10, 20, 20])
+        first = target.get_nowait()
+        handler.release_capacity()
+        handler.emit(_record(message="after resolution"))
+
+    second = target.get_nowait()
+    handler.release_capacity()
+    assert first.media_request_ids == (10, 20)
+    assert first.message == "[url]"
+    assert second.media_request_ids == (10, 20)
+    assert second.message == "after resolution"
+    assert target.empty()
+
+
+def test_reporter_stop_flushes_deferred_snapshots_with_known_ids() -> None:
+    snapshots: list[error_reporter.ErrorSnapshot] = []
+    reporter = error_reporter.ErrorReporter(snapshots.append)
+    deferred = error_reporter.DeferredErrorSnapshots()
+    with (
+        error_reporter.defer_error_snapshots(deferred),
+        error_reporter.bind_context(media_request_ids=(10,)),
+    ):
+        reporter.handler.emit(_record())
+
+    reporter.stop()
+    deferred.finish([10, 20])
+
+    assert len(snapshots) == 1
+    assert snapshots[0].media_request_ids == (10,)
+
+
+def test_stopping_one_reporter_does_not_close_other_deferred_snapshots() -> None:
+    first: list[error_reporter.ErrorSnapshot] = []
+    second: list[error_reporter.ErrorSnapshot] = []
+    first_reporter = error_reporter.ErrorReporter(first.append)
+    second_reporter = error_reporter.ErrorReporter(second.append)
+    deferred = error_reporter.DeferredErrorSnapshots()
+    with (
+        error_reporter.defer_error_snapshots(deferred),
+        error_reporter.bind_context(media_request_ids=(10,)),
+    ):
+        first_reporter.handler.emit(_record())
+        second_reporter.handler.emit(_record())
+
+    first_reporter.stop()
+    deferred.finish([10, 20])
+    second_reporter.stop()
+
+    assert [snapshot.media_request_ids for snapshot in first] == [(10,)]
+    assert [snapshot.media_request_ids for snapshot in second] == [(10, 20)]
 
 
 def test_blocked_writer_and_full_queue_never_builds_dropped_snapshot(

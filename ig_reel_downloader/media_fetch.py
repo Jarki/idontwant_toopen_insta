@@ -11,6 +11,7 @@ from ig_reel_downloader.downloaders.base import (
     DownloadFailureReason,
     ProviderItemRef,
     ResolutionError,
+    ResolvedMediaRequest,
     UrlCandidate,
 )
 from ig_reel_downloader.repository.base import Repository
@@ -25,6 +26,7 @@ class MediaFetchResult:
     url: str
     failure_reason: DownloadFailureReason | None = None
     skipped: bool = False
+    newly_downloaded: bool = False
 
 
 class MediaFetchService:
@@ -37,6 +39,16 @@ class MediaFetchService:
         candidate: UrlCandidate,
         media_request_id: int,
     ) -> MediaFetchResult:
+        resolved = self.resolve(candidate, media_request_id)
+        if isinstance(resolved, MediaFetchResult):
+            return resolved
+        return self.fetch_group([candidate], [media_request_id], resolved)
+
+    def resolve(
+        self,
+        candidate: UrlCandidate,
+        media_request_id: int,
+    ) -> ResolvedMediaRequest | MediaFetchResult:
         result_url = candidate.normalized_url or candidate.url
         try:
             resolve_result = candidate.downloader.resolve(candidate)
@@ -107,7 +119,70 @@ class MediaFetchService:
                 failure_reason=failure_reason,
             )
 
-        request = resolve_result.request
+        return resolve_result.request
+
+    def fetch_group(
+        self,
+        candidates: list[UrlCandidate],
+        media_request_ids: list[int],
+        request: ResolvedMediaRequest,
+    ) -> MediaFetchResult:
+        result = self.fetch_resolved(
+            candidates[0],
+            media_request_ids[0],
+            request,
+            media_request_ids=tuple(media_request_ids),
+        )
+        self.record_group_result(candidates, media_request_ids, request, result)
+        return result
+
+    def record_group_result(
+        self,
+        candidates: list[UrlCandidate],
+        media_request_ids: list[int],
+        request: ResolvedMediaRequest,
+        result: MediaFetchResult,
+    ) -> None:
+        first_error: Exception | None = None
+        media_persisted = not result.newly_downloaded
+        for candidate, media_request_id in zip(
+            candidates, media_request_ids, strict=True
+        ):
+            try:
+                if result.media is not None:
+                    if media_persisted:
+                        self.repository.mark_media_request_succeeded(
+                            media_request_id, result.media.id
+                        )
+                    else:
+                        self.repository.insert_media_for_request(
+                            media_request_id, result.media
+                        )
+                        media_persisted = True
+                else:
+                    self._record_failure(
+                        media_request_id,
+                        candidate,
+                        result.url,
+                        result.failure_reason or "unknown",
+                        request.provider_item_ref,
+                    )
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def fetch_resolved(
+        self,
+        candidate: UrlCandidate,
+        media_request_id: int,
+        request: ResolvedMediaRequest,
+        *,
+        media_request_ids: tuple[int, ...] | None = None,
+    ) -> MediaFetchResult:
+        del candidate
+        context_request_ids = media_request_ids or (media_request_id,)
         ref = request.provider_item_ref
         cached = self.repository.get_media_by_provider_item(
             ref.provider,
@@ -121,10 +196,6 @@ class MediaFetchService:
                 cached.media_kind,
                 cached.provider_item_id,
             )
-            self.repository.mark_media_request_succeeded(
-                media_request_id,
-                cached.id,
-            )
             return MediaFetchResult(
                 media=cached, url=request.normalized_url or request.url
             )
@@ -137,7 +208,7 @@ class MediaFetchService:
         )
         try:
             with error_reporter.bind_context(
-                media_request_ids=(media_request_id,),
+                media_request_ids=context_request_ids,
                 provider=ref.provider,
                 media_kind=ref.media_kind,
                 stage="download",
@@ -149,7 +220,7 @@ class MediaFetchService:
         except Exception:
             failure_url = request.normalized_url or request.url
             with error_reporter.bind_context(
-                media_request_ids=(media_request_id,),
+                media_request_ids=context_request_ids,
                 provider=ref.provider,
                 media_kind=ref.media_kind,
                 stage="download",
@@ -158,13 +229,6 @@ class MediaFetchService:
                     "Unexpected error while downloading media",
                     extra={"event_code": "media.download_unexpected"},
                 )
-            self._record_failure(
-                media_request_id,
-                candidate,
-                failure_url,
-                "unknown",
-                ref,
-            )
             return MediaFetchResult(
                 media=None,
                 url=failure_url,
@@ -180,13 +244,6 @@ class MediaFetchService:
                 ref.provider_item_id,
                 failure_reason,
             )
-            self._record_failure(
-                media_request_id,
-                candidate,
-                failure_url,
-                failure_reason,
-                ref,
-            )
             return MediaFetchResult(
                 media=None,
                 url=failure_url,
@@ -196,7 +253,7 @@ class MediaFetchService:
         if not _identity_matches(download_result.media, ref):
             failure_url = request.normalized_url or request.url
             with error_reporter.bind_context(
-                media_request_ids=(media_request_id,),
+                media_request_ids=context_request_ids,
                 provider=ref.provider,
                 media_kind=ref.media_kind,
                 stage="validate_identity",
@@ -205,13 +262,6 @@ class MediaFetchService:
                     "Downloader returned an unexpected media identity",
                     extra={"event_code": "media.identity_mismatch"},
                 )
-            self._record_failure(
-                media_request_id,
-                candidate,
-                failure_url,
-                "unknown",
-                ref,
-            )
             return MediaFetchResult(
                 media=None,
                 url=failure_url,
@@ -226,13 +276,10 @@ class MediaFetchService:
             download_result.media.provider_item_id,
             f" ({duration_str})" if duration_str else "",
         )
-        self.repository.insert_media_for_request(
-            media_request_id,
-            download_result.media,
-        )
         return MediaFetchResult(
             media=download_result.media,
             url=request.normalized_url or request.url,
+            newly_downloaded=True,
         )
 
     def _record_failure(
