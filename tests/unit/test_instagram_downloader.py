@@ -43,6 +43,24 @@ def make_post_request(
     )
 
 
+def test_share_https_handler_uses_supported_urllib_interface(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = instagram._PublicInstagramHTTPSHandler()
+    request = urllib.request.Request("https://www.instagram.com/share/example")
+    calls = []
+
+    def do_open(connection: object, req: object, **kwargs: object) -> object:
+        calls.append((connection, req, kwargs))
+        return request
+
+    monkeypatch.setattr(handler, "do_open", do_open)
+    assert handler.https_open(request) is request
+    assert calls == [
+        (instagram._PublicInstagramConnection, request, {"context": handler._context})
+    ]
+
+
 @pytest.mark.parametrize(
     "address",
     ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "fc00::1", "224.0.0.1"],

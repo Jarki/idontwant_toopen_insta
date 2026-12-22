@@ -382,7 +382,6 @@ class _PublicInstagramHTTPSHandler(urllib.request.HTTPSHandler):
             _PublicInstagramConnection,
             req,
             context=self._context,
-            check_hostname=self._check_hostname,
         )
 
 
