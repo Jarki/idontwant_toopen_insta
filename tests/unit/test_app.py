@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import concurrent.futures
 import datetime
 import logging
-from dataclasses import dataclass
+import queue
+import threading
+import urllib.error
+from dataclasses import dataclass, replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -19,8 +24,9 @@ from ig_reel_downloader.downloaders import (
     ResolvedMediaRequest,
     ResolveResult,
     UrlCandidate,
+    instagram as instagram_module,
 )
-from ig_reel_downloader.media_fetch import MediaFetchResult
+from ig_reel_downloader.media_fetch import MediaFetchResult, MediaFetchService
 from ig_reel_downloader.renderers import (
     RenderConstraints,
     RenderedItem,
@@ -258,6 +264,42 @@ class FakeFetchService:
         self.candidates: list[UrlCandidate] = []
         self.media_request_ids: list[int] = []
 
+    def resolve(
+        self,
+        candidate: UrlCandidate,
+        media_request_id: int,
+    ) -> ResolvedMediaRequest | MediaFetchResult:
+        del media_request_id
+        result = candidate.downloader.resolve(candidate)
+        if result.request is not None:
+            return result.request
+        return MediaFetchResult(
+            media=None,
+            url=candidate.url,
+            failure_reason=result.failure_reason,
+            skipped=result.skipped,
+        )
+
+    def fetch_resolved(
+        self,
+        candidate: UrlCandidate,
+        media_request_id: int,
+        request: ResolvedMediaRequest,
+        *,
+        media_request_ids: tuple[int, ...] | None = None,
+    ) -> MediaFetchResult:
+        del request, media_request_ids
+        return self.fetch(candidate, media_request_id)
+
+    def record_group_result(
+        self,
+        candidates: list[UrlCandidate],
+        media_request_ids: list[int],
+        request: ResolvedMediaRequest,
+        result: MediaFetchResult,
+    ) -> None:
+        pass
+
     def fetch(
         self,
         candidate: UrlCandidate,
@@ -362,7 +404,8 @@ class FakeDownloader:
             request=ResolvedMediaRequest(
                 url=candidate.url,
                 downloader=self,
-                provider_item_ref=ProviderItemRef("instagram", "reel", "ABC123"),
+                provider_item_ref=candidate.local_ref
+                or ProviderItemRef("instagram", "reel", "ABC123"),
                 normalized_url=candidate.normalized_url,
             )
         )
@@ -487,6 +530,882 @@ def test_message_handler_uses_registry_fetch_service_renderer_and_sender(
     assert events[0] == "registry"
     assert set(events[1:-1]) == {f"fetch:{first_url}", f"fetch:{second_url}"}
     assert events[-1] == "sender"
+
+
+@pytest.mark.parametrize("share_first", [True, False])
+def test_share_and_direct_are_downloaded_and_delivered_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, share_first: bool
+) -> None:
+    direct_url = "https://www.instagram.com/reel/ABC123"
+    share_url = "https://www.instagram.com/share/token"
+    other_url = "https://www.instagram.com/reel/OTHER"
+    main_thread = threading.get_ident()
+
+    class DownloadingFake(FakeDownloader):
+        def __init__(self) -> None:
+            self.downloaded: list[str] = []
+            self.resolve_threads: list[int] = []
+            self.download_threads: list[int] = []
+
+        def resolve(self, candidate: UrlCandidate) -> ResolveResult:
+            self.resolve_threads.append(threading.get_ident())
+            return super().resolve(candidate)
+
+        def download(
+            self, request: ResolvedMediaRequest, context: DownloadContext
+        ) -> MediaDownloadResult:
+            self.download_threads.append(threading.get_ident())
+            item_id = request.provider_item_ref.provider_item_id
+            self.downloaded.append(item_id)
+            return MediaDownloadResult(media=make_media(request.url, item_id))
+
+    class DownloadRepository(FakeRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.succeeded: list[tuple[int, str]] = []
+
+        def get_media_by_provider_item(
+            self, provider: str, media_kind: str, provider_item_id: str
+        ) -> None:
+            return None
+
+        def insert_media_for_request(
+            self, media_request_id: int, media: MediaItem
+        ) -> None:
+            self.succeeded.append((media_request_id, media.id))
+
+        def mark_media_request_succeeded(
+            self, media_request_id: int, media_item_id: str
+        ) -> None:
+            self.succeeded.append((media_request_id, media_item_id))
+
+    downloader = DownloadingFake()
+    direct = replace(make_candidate(direct_url, "ABC123"), downloader=downloader)
+    share = replace(
+        direct, url=share_url, link_type="share", local_ref=None, normalized_url=None
+    )
+    other = replace(make_candidate(other_url, "OTHER"), downloader=downloader)
+    first, second = (share, direct) if share_first else (direct, share)
+    events: list[str] = []
+    repository = DownloadRepository()
+    service = MediaFetchService(repository, tmp_path)
+    sender = FakeSender(events)
+    app = build_app(
+        monkeypatch, FakeRegistry([first, other, second], events), service, sender
+    )
+
+    asyncio.run(app._message_handler(FakeUpdate("links", FakeChat()), object()))
+
+    assert sorted(downloader.downloaded) == ["ABC123", "OTHER"]
+    assert [media.provider_item_id for media in sender.media_items[0]] == [
+        "ABC123",
+        "OTHER",
+    ]
+    assert sorted(repository.succeeded) == [
+        (100, "instagram:reel:ABC123"),
+        (101, "instagram:reel:OTHER"),
+        (102, "instagram:reel:ABC123"),
+    ]
+    assert repository.delivered_request_ids == [100, 102, 101]
+    assert all(thread != main_thread for thread in downloader.resolve_threads)
+    assert all(thread != main_thread for thread in downloader.download_threads)
+
+
+def test_direct_download_progresses_while_duplicate_share_is_resolving(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    direct_url = "https://www.instagram.com/reel/ABC123"
+    share_url = "https://www.instagram.com/share/token"
+    share_release = threading.Event()
+    download_started = threading.Event()
+
+    class SlowShareDownloader(FakeDownloader):
+        def __init__(self) -> None:
+            self.download_count = 0
+
+        def resolve(self, candidate: UrlCandidate) -> ResolveResult:
+            if candidate.link_type == "share":
+                share_release.wait(timeout=5)
+            return super().resolve(candidate)
+
+        def download(
+            self, request: ResolvedMediaRequest, context: DownloadContext
+        ) -> MediaDownloadResult:
+            self.download_count += 1
+            download_started.set()
+            return MediaDownloadResult(media=make_media(request.url, "ABC123"))
+
+    class DownloadRepository(FakeRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.succeeded: list[tuple[int, str]] = []
+
+        def get_media_by_provider_item(
+            self, provider: str, media_kind: str, provider_item_id: str
+        ) -> None:
+            return None
+
+        def insert_media_for_request(
+            self, media_request_id: int, media: MediaItem
+        ) -> None:
+            self.succeeded.append((media_request_id, media.id))
+
+        def mark_media_request_succeeded(
+            self, media_request_id: int, media_item_id: str
+        ) -> None:
+            self.succeeded.append((media_request_id, media_item_id))
+
+    downloader = SlowShareDownloader()
+    direct = replace(make_candidate(direct_url, "ABC123"), downloader=downloader)
+    share = replace(
+        direct, url=share_url, link_type="share", local_ref=None, normalized_url=None
+    )
+    events: list[str] = []
+    repository = DownloadRepository()
+    sender = FakeSender(events)
+    app = build_app(
+        monkeypatch,
+        FakeRegistry([share, direct], events),
+        MediaFetchService(repository, tmp_path),
+        sender,
+    )
+
+    async def handle() -> bool:
+        task = asyncio.create_task(
+            app._message_handler(FakeUpdate("links", FakeChat()), object())
+        )
+        try:
+            started_before_share_resolved = await asyncio.to_thread(
+                download_started.wait, 1
+            )
+        finally:
+            share_release.set()
+        await task
+        return started_before_share_resolved
+
+    assert asyncio.run(handle())
+    assert downloader.download_count == 1
+    assert sorted(repository.succeeded) == [
+        (100, "instagram:reel:ABC123"),
+        (101, "instagram:reel:ABC123"),
+    ]
+    assert repository.delivered_request_ids == [100, 101]
+    assert len(sender.media_items[0]) == 1
+
+
+@pytest.mark.parametrize("snapshot_failure", [False, True])
+@pytest.mark.parametrize("fetch_completed", [False, True])
+def test_cancellation_persists_fetch_during_resolution(
+    monkeypatch: pytest.MonkeyPatch, snapshot_failure: bool, fetch_completed: bool
+) -> None:
+    first = make_candidate("https://www.instagram.com/reel/FIRST", "FIRST")
+    second = make_candidate("https://www.instagram.com/reel/SECOND", "SECOND")
+    resolution = first.downloader.resolve(first).request
+    assert resolution is not None
+    release_resolution = threading.Event()
+    release_fetch = threading.Event()
+    recorded: list[int] = []
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        resolution_started = asyncio.Event()
+        fetch_started = asyncio.Event()
+        fetch_finished = asyncio.Event()
+
+        class BlockingService(FakeFetchService):
+            def resolve(
+                self, candidate: UrlCandidate, request_id: int
+            ) -> MediaFetchResult:
+                loop.call_soon_threadsafe(resolution_started.set)
+                release_resolution.wait(timeout=5)
+                return MediaFetchResult(media=None, url=candidate.url)
+
+            def fetch_resolved(
+                self,
+                candidate: UrlCandidate,
+                request_id: int,
+                request: ResolvedMediaRequest,
+                *,
+                media_request_ids: tuple[int, ...] | None = None,
+            ) -> MediaFetchResult:
+                loop.call_soon_threadsafe(fetch_started.set)
+                release_fetch.wait(timeout=5)
+                loop.call_soon_threadsafe(fetch_finished.set)
+                return MediaFetchResult(
+                    media=make_media(first.url, "FIRST"), url=first.url
+                )
+
+            def record_group_result(
+                self,
+                candidates: list[UrlCandidate],
+                media_request_ids: list[int],
+                request: ResolvedMediaRequest,
+                result: MediaFetchResult,
+            ) -> None:
+                recorded.extend(media_request_ids)
+
+        if snapshot_failure:
+
+            def fail_finish(self: object, request_ids: object) -> None:
+                raise RuntimeError("snapshot finalization failed")
+
+            monkeypatch.setattr(
+                app_module.error_reporter.DeferredErrorSnapshots, "finish", fail_finish
+            )
+        service = BlockingService({}, [])
+        app = build_app(monkeypatch, FakeRegistry([], []), service, FakeSender([]))
+        existing_tasks = asyncio.all_tasks()
+        task = asyncio.create_task(
+            app._get_media_items(
+                [first, first, second], [100, 101, 102], {0: resolution, 1: resolution}
+            )
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(resolution_started.wait(), fetch_started.wait()), 2
+            )
+            if fetch_completed:
+                release_fetch.set()
+                await asyncio.wait_for(fetch_finished.wait(), 2)
+            task.cancel("stop request")
+            await asyncio.sleep(0)
+            if not fetch_completed:
+                assert not task.done()
+                task.cancel("second request")
+            release_fetch.set()
+            with pytest.raises(asyncio.CancelledError, match="stop request"):
+                await asyncio.wait_for(task, 2)
+            assert recorded == [100, 101]
+            assert not (asyncio.all_tasks() - existing_tasks)
+        finally:
+            release_resolution.set()
+            release_fetch.set()
+
+    asyncio.run(exercise())
+
+
+def test_snapshot_finalization_failure_persists_running_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = make_candidate("https://www.instagram.com/reel/FIRST", "FIRST")
+    second = make_candidate("https://www.instagram.com/reel/SECOND", "SECOND")
+    resolution = first.downloader.resolve(first).request
+    assert resolution is not None
+    release_resolution = threading.Event()
+    release_fetch = threading.Event()
+    recorded: list[int] = []
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        fetch_started = asyncio.Event()
+        finalization_started = asyncio.Event()
+
+        class BlockingService(FakeFetchService):
+            def resolve(
+                self, candidate: UrlCandidate, request_id: int
+            ) -> MediaFetchResult:
+                release_resolution.wait(timeout=5)
+                return MediaFetchResult(media=None, url=candidate.url)
+
+            def fetch_resolved(
+                self,
+                candidate: UrlCandidate,
+                request_id: int,
+                request: ResolvedMediaRequest,
+                *,
+                media_request_ids: tuple[int, ...] | None = None,
+            ) -> MediaFetchResult:
+                loop.call_soon_threadsafe(fetch_started.set)
+                release_fetch.wait(timeout=5)
+                return MediaFetchResult(
+                    media=make_media(first.url, "FIRST"), url=first.url
+                )
+
+            def record_group_result(
+                self,
+                candidates: list[UrlCandidate],
+                media_request_ids: list[int],
+                request: ResolvedMediaRequest,
+                result: MediaFetchResult,
+            ) -> None:
+                recorded.extend(media_request_ids)
+
+        def fail_finish(self: object, request_ids: object) -> None:
+            finalization_started.set()
+            raise RuntimeError("snapshot finalization failed")
+
+        monkeypatch.setattr(
+            app_module.error_reporter.DeferredErrorSnapshots, "finish", fail_finish
+        )
+        service = BlockingService({}, [])
+        app = build_app(monkeypatch, FakeRegistry([], []), service, FakeSender([]))
+        task = asyncio.create_task(
+            app._get_media_items([first, second], [100, 101], {0: resolution})
+        )
+        try:
+            await asyncio.wait_for(fetch_started.wait(), 2)
+            release_resolution.set()
+            await asyncio.wait_for(finalization_started.wait(), 2)
+            assert not task.done()
+            release_fetch.set()
+            with pytest.raises(RuntimeError, match="snapshot finalization failed"):
+                await asyncio.wait_for(task, 2)
+            assert recorded == [100]
+        finally:
+            release_resolution.set()
+            release_fetch.set()
+
+    asyncio.run(exercise())
+
+
+def test_cancellation_waits_for_group_finalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidate = make_candidate("https://www.instagram.com/reel/FIRST", "FIRST")
+    resolution = candidate.downloader.resolve(candidate).request
+    assert resolution is not None
+    release_record = threading.Event()
+    recorded: list[int] = []
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        record_started = asyncio.Event()
+
+        class BlockingService(FakeFetchService):
+            def record_group_result(
+                self,
+                candidates: list[UrlCandidate],
+                media_request_ids: list[int],
+                request: ResolvedMediaRequest,
+                result: MediaFetchResult,
+            ) -> None:
+                loop.call_soon_threadsafe(record_started.set)
+                release_record.wait(timeout=5)
+                recorded.extend(media_request_ids)
+
+        service = BlockingService(
+            {candidate.url: MediaFetchResult(media=None, url=candidate.url)}, []
+        )
+        app = build_app(monkeypatch, FakeRegistry([], []), service, FakeSender([]))
+        existing_tasks = asyncio.all_tasks()
+        task = asyncio.create_task(
+            app._get_media_items([candidate], [100], {0: resolution})
+        )
+        try:
+            await asyncio.wait_for(record_started.wait(), 2)
+            task.cancel("stop request")
+            await asyncio.sleep(0)
+            assert not task.done()
+            release_record.set()
+            with pytest.raises(asyncio.CancelledError, match="stop request"):
+                await asyncio.wait_for(task, 2)
+            assert recorded == [100]
+            assert not (asyncio.all_tasks() - existing_tasks)
+        finally:
+            release_record.set()
+
+    asyncio.run(exercise())
+
+
+def test_fetch_progresses_when_resolution_executor_is_saturated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    direct = make_candidate("https://www.instagram.com/reel/FIRST", "FIRST")
+    shares = [
+        make_candidate(f"https://www.instagram.com/share/{index}", str(index))
+        for index in range(2)
+    ]
+    release_resolutions = threading.Event()
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        resolution_started = asyncio.Event()
+        fetch_started = asyncio.Event()
+
+        class BlockingService(FakeFetchService):
+            def resolve(
+                self, candidate: UrlCandidate, request_id: int
+            ) -> MediaFetchResult:
+                loop.call_soon_threadsafe(resolution_started.set)
+                release_resolutions.wait(timeout=5)
+                return MediaFetchResult(media=None, url=candidate.url)
+
+            def fetch_resolved(
+                self,
+                candidate: UrlCandidate,
+                request_id: int,
+                request: ResolvedMediaRequest,
+                *,
+                media_request_ids: tuple[int, ...] | None = None,
+            ) -> MediaFetchResult:
+                loop.call_soon_threadsafe(fetch_started.set)
+                return MediaFetchResult(
+                    media=make_media(direct.url, "FIRST"), url=direct.url
+                )
+
+        resolution = direct.downloader.resolve(direct).request
+        assert resolution is not None
+        service = BlockingService({}, [])
+        app = build_app(monkeypatch, FakeRegistry([], []), service, FakeSender([]))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            loop.set_default_executor(executor)
+            task = asyncio.create_task(
+                app._get_media_items(
+                    [direct, *shares], [100, 101, 102], {0: resolution}
+                )
+            )
+            try:
+                await asyncio.wait_for(resolution_started.wait(), 2)
+                await asyncio.wait_for(fetch_started.wait(), 2)
+            finally:
+                release_resolutions.set()
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(exercise())
+
+
+def test_group_failure_does_not_prevent_other_duplicate_outcome_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fetched = threading.Event()
+    direct_url = "https://www.instagram.com/reel/ABC123"
+    share_url = "https://www.instagram.com/share/token"
+    bad_url = "https://www.instagram.com/reel/BAD"
+
+    class DelayedShare(FakeDownloader):
+        def resolve(self, candidate: UrlCandidate) -> ResolveResult:
+            if candidate.link_type == "share":
+                fetched.wait(timeout=5)
+            return super().resolve(candidate)
+
+    class PartlyFailingFetch(FakeFetchService):
+        def __init__(self) -> None:
+            super().__init__(
+                {
+                    direct_url: MediaFetchResult(
+                        media=make_media(direct_url, "ABC123"), url=direct_url
+                    )
+                },
+                [],
+            )
+            self.recorded: list[int] = []
+
+        def fetch_resolved(
+            self,
+            candidate: UrlCandidate,
+            media_request_id: int,
+            request: ResolvedMediaRequest,
+            *,
+            media_request_ids: tuple[int, ...] | None = None,
+        ) -> MediaFetchResult:
+            if request.provider_item_ref.provider_item_id == "BAD":
+                raise RuntimeError("repository failed")
+            fetched.set()
+            return super().fetch_resolved(
+                candidate,
+                media_request_id,
+                request,
+                media_request_ids=media_request_ids,
+            )
+
+        def record_group_result(
+            self,
+            candidates: list[UrlCandidate],
+            media_request_ids: list[int],
+            request: ResolvedMediaRequest,
+            result: MediaFetchResult,
+        ) -> None:
+            self.recorded.extend(media_request_ids)
+
+    downloader = DelayedShare()
+    direct = replace(make_candidate(direct_url, "ABC123"), downloader=downloader)
+    share = replace(
+        direct, url=share_url, link_type="share", local_ref=None, normalized_url=None
+    )
+    bad = make_candidate(bad_url, "BAD")
+    service = PartlyFailingFetch()
+    app = build_app(
+        monkeypatch,
+        FakeRegistry([direct, share, bad], []),
+        service,
+        FakeSender([]),
+    )
+
+    with pytest.raises(RuntimeError, match="repository failed"):
+        asyncio.run(app._message_handler(FakeUpdate("links", FakeChat()), object()))
+
+    assert sorted(service.recorded) == [100, 101]
+
+
+def test_resolution_exception_drains_other_resolutions_and_fetches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    direct_url = "https://www.instagram.com/reel/ABC123"
+    share_url = "https://www.instagram.com/share/token"
+    bad_url = "https://www.instagram.com/reel/BAD"
+    release_share = threading.Event()
+    release_fetch = threading.Event()
+    download_started = threading.Event()
+    resolution_failed = threading.Event()
+    target: queue.Queue[app_module.error_reporter.ErrorSnapshot] = queue.Queue()
+    handler = app_module.error_reporter.ErrorReporterHandler(
+        target, threading.BoundedSemaphore(2)
+    )
+    provider_logger = logging.Logger("test.resolution_drain_provider", logging.ERROR)
+    provider_logger.addHandler(handler)
+
+    class PartlyFailingFetch(FakeFetchService):
+        def __init__(self) -> None:
+            super().__init__(
+                {
+                    direct_url: MediaFetchResult(
+                        media=make_media(direct_url, "ABC123"), url=direct_url
+                    )
+                },
+                [],
+            )
+            self.recorded: list[int] = []
+
+        def resolve(
+            self, candidate: UrlCandidate, media_request_id: int
+        ) -> ResolvedMediaRequest | MediaFetchResult:
+            if candidate.url == bad_url:
+                download_started.wait(timeout=5)
+                resolution_failed.set()
+                raise RuntimeError("resolution persistence failed")
+            if candidate.url == share_url:
+                release_share.wait(timeout=5)
+            return super().resolve(candidate, media_request_id)
+
+        def fetch_resolved(
+            self,
+            candidate: UrlCandidate,
+            media_request_id: int,
+            request: ResolvedMediaRequest,
+            *,
+            media_request_ids: tuple[int, ...] | None = None,
+        ) -> MediaFetchResult:
+            provider_logger.error(
+                "provider failure", extra={"event_code": "provider.failure"}
+            )
+            download_started.set()
+            release_fetch.wait(timeout=5)
+            return super().fetch_resolved(
+                candidate,
+                media_request_id,
+                request,
+                media_request_ids=media_request_ids,
+            )
+
+        def record_group_result(
+            self,
+            candidates: list[UrlCandidate],
+            media_request_ids: list[int],
+            request: ResolvedMediaRequest,
+            result: MediaFetchResult,
+        ) -> None:
+            self.recorded.extend(media_request_ids)
+
+    direct = make_candidate(direct_url, "ABC123")
+    share = replace(
+        direct, url=share_url, link_type="share", local_ref=None, normalized_url=None
+    )
+    service = PartlyFailingFetch()
+    app = build_app(
+        monkeypatch,
+        FakeRegistry([direct, share, make_candidate(bad_url, "BAD")], []),
+        service,
+        FakeSender([]),
+    )
+
+    async def handle() -> app_module.error_reporter.ErrorSnapshot:
+        task = asyncio.create_task(
+            app._message_handler(FakeUpdate("links", FakeChat()), object())
+        )
+        try:
+            assert await asyncio.to_thread(resolution_failed.wait, 1)
+            completed, _ = await asyncio.wait({task}, timeout=0.1)
+            assert not completed
+            release_share.set()
+            snapshot = await asyncio.to_thread(target.get, True, 1)
+            handler.release_capacity()
+            assert not task.done()
+        finally:
+            release_share.set()
+            release_fetch.set()
+        with pytest.raises(RuntimeError, match="resolution persistence failed"):
+            await task
+        return snapshot
+
+    try:
+        snapshot = asyncio.run(handle())
+    finally:
+        release_share.set()
+        release_fetch.set()
+        provider_logger.removeHandler(handler)
+
+    assert snapshot.media_request_ids == (100, 101)
+    assert sorted(service.recorded) == [100, 101]
+
+
+def test_late_duplicate_is_included_in_provider_error_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    release_share = threading.Event()
+    download_started = threading.Event()
+    target: queue.Queue[app_module.error_reporter.ErrorSnapshot] = queue.Queue()
+    handler = app_module.error_reporter.ErrorReporterHandler(
+        target, threading.BoundedSemaphore(2)
+    )
+    provider_logger = logging.Logger("test.late_duplicate_provider", logging.ERROR)
+    provider_logger.addHandler(handler)
+
+    class ReportingDownloader(FakeDownloader):
+        def resolve(self, candidate: UrlCandidate) -> ResolveResult:
+            if candidate.link_type == "share":
+                release_share.wait(timeout=5)
+            return super().resolve(candidate)
+
+        def download(
+            self, request: ResolvedMediaRequest, context: DownloadContext
+        ) -> MediaDownloadResult:
+            provider_logger.error(
+                "provider failure", extra={"event_code": "provider.failure"}
+            )
+            download_started.set()
+            return MediaDownloadResult(media=None, failure_reason="unknown")
+
+    class FailureRepository(FakeRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed: list[int] = []
+
+        def get_media_by_provider_item(
+            self, provider: str, media_kind: str, provider_item_id: str
+        ) -> None:
+            return None
+
+        def mark_media_request_failed(
+            self,
+            media_request_id: int,
+            failure_reason: str,
+            failure_url: str,
+            provider_item_id: str | None,
+        ) -> None:
+            self.failed.append(media_request_id)
+
+    direct_url = "https://www.instagram.com/reel/ABC123"
+    share_url = "https://www.instagram.com/share/token"
+    downloader = ReportingDownloader()
+    direct = replace(make_candidate(direct_url, "ABC123"), downloader=downloader)
+    share = replace(
+        direct, url=share_url, link_type="share", local_ref=None, normalized_url=None
+    )
+    repository = FailureRepository()
+    app = build_app(
+        monkeypatch,
+        FakeRegistry([share, direct], []),
+        MediaFetchService(repository, tmp_path),
+        FakeSender([]),
+    )
+
+    async def handle() -> None:
+        task = asyncio.create_task(
+            app._message_handler(FakeUpdate("links", FakeChat()), object())
+        )
+        try:
+            assert await asyncio.to_thread(download_started.wait, 1)
+            assert target.empty()
+        finally:
+            release_share.set()
+        await task
+
+    try:
+        asyncio.run(handle())
+        snapshot = target.get_nowait()
+        handler.release_capacity()
+    finally:
+        release_share.set()
+        provider_logger.removeHandler(handler)
+
+    assert snapshot.media_request_ids == (100, 101)
+    assert snapshot.component == "download"
+    assert sorted(repository.failed) == [100, 101]
+
+
+def test_gif_share_resolution_failure_drains_other_shares(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failed = threading.Event()
+    release_other = threading.Event()
+    other_finished = threading.Event()
+
+    class PartlyFailingFetch(FakeFetchService):
+        def resolve(
+            self, candidate: UrlCandidate, media_request_id: int
+        ) -> ResolvedMediaRequest | MediaFetchResult:
+            if candidate.url.endswith("/bad"):
+                failed.set()
+                raise RuntimeError("resolution persistence failed")
+            release_other.wait(timeout=5)
+            other_finished.set()
+            return super().resolve(candidate, media_request_id)
+
+    def share(url: str) -> UrlCandidate:
+        return replace(
+            make_candidate(url, "ABC123"),
+            link_type="share",
+            local_ref=None,
+            normalized_url=None,
+        )
+
+    service = PartlyFailingFetch({}, [])
+    app = build_app(
+        monkeypatch,
+        FakeRegistry(
+            [
+                share("https://www.instagram.com/share/bad"),
+                share("https://www.instagram.com/share/other"),
+            ],
+            [],
+        ),
+        service,
+        FakeSender([]),
+    )
+    app.judgmental_chance = 1.0
+    app.judgmental_gifs = ["https://example.test/gif"]
+    chat = FakeChat()
+
+    async def handle() -> None:
+        task = asyncio.create_task(
+            app._message_handler(FakeUpdate("links", chat), object())
+        )
+        try:
+            assert await asyncio.to_thread(failed.wait, 1)
+            completed, _ = await asyncio.wait({task}, timeout=0.1)
+            assert not completed
+        finally:
+            release_other.set()
+        with pytest.raises(RuntimeError, match="resolution persistence failed"):
+            await task
+
+    asyncio.run(handle())
+
+    assert other_finished.is_set()
+    assert chat.sent_animations == []
+
+
+def test_unknown_failed_share_does_not_send_judgmental_gif(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class FailedShare(FakeDownloader):
+        def resolve(self, candidate: UrlCandidate) -> ResolveResult:
+            return ResolveResult(request=None, failure_reason="unknown")
+
+    class FailureRepository(FakeRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed: list[str] = []
+
+        def mark_media_request_failed(
+            self,
+            media_request_id: int,
+            failure_reason: str,
+            failure_url: str,
+            provider_item_id: str | None,
+        ) -> None:
+            self.failed.append(failure_reason)
+
+    url = "https://www.instagram.com/share/token"
+    candidate = replace(
+        make_candidate(url, "ABC123"),
+        downloader=FailedShare(),
+        link_type="share",
+        local_ref=None,
+        normalized_url=None,
+    )
+    repository = FailureRepository()
+    sender = FakeSender([])
+    app = build_app(
+        monkeypatch,
+        FakeRegistry([candidate], []),
+        MediaFetchService(repository, tmp_path),
+        sender,
+    )
+    app.judgmental_chance = 1.0
+    app.judgmental_gifs = ["https://example.test/gif"]
+    chat = FakeChat()
+
+    asyncio.run(app._message_handler(FakeUpdate(url, chat), object()))
+
+    assert repository.failed == ["unknown"]
+    assert chat.sent_animations == []
+    assert sender.media_items == []
+
+
+@pytest.mark.parametrize("destination", ["reel/ABC123", "p/ABC123"])
+def test_disabled_share_destination_does_not_send_judgmental_gif(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, destination: str
+) -> None:
+    class RedirectOpener:
+        def open(self, url: str, timeout: int) -> None:
+            raise urllib.error.HTTPError(
+                url,
+                302,
+                "Found",
+                {"Location": f"https://www.instagram.com/{destination}"},
+                None,
+            )
+
+    monkeypatch.setattr(
+        instagram_module.urllib.request,
+        "build_opener",
+        lambda *_args: RedirectOpener(),
+    )
+
+    class FailureRepository(FakeRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed: list[tuple[int, str]] = []
+
+        def mark_media_request_failed(
+            self,
+            media_request_id: int,
+            failure_reason: str,
+            failure_url: str,
+            provider_item_id: str | None,
+        ) -> None:
+            self.failed.append((media_request_id, failure_reason))
+
+    url = "https://www.instagram.com/share/token"
+    share = instagram_module.InstagramShareDownloader(
+        None
+        if destination.startswith("reel/")
+        else instagram_module.InstagramReelDownloader(),
+        None
+        if destination.startswith("p/")
+        else instagram_module.InstagramPostDownloader(),
+    )
+    candidate = share.extract_candidates(url)[0]
+    events: list[str] = []
+    repository = FailureRepository()
+    sender = FakeSender(events)
+    app = build_app(
+        monkeypatch,
+        FakeRegistry([candidate], events),
+        MediaFetchService(repository, tmp_path),
+        sender,
+    )
+    app.judgmental_chance = 1.0
+    app.judgmental_gifs = ["https://example.test/gif"]
+    chat = FakeChat()
+
+    asyncio.run(app._message_handler(FakeUpdate(url, chat), object()))
+
+    assert len(repository.inserted_requests) == 1
+    assert repository.failed == [(100, "unsupported")]
+    assert chat.sent_animations == []
+    assert sender.media_items == []
 
 
 def test_unexpected_render_failure_reports_bound_context_once(

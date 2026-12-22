@@ -10,6 +10,11 @@ from ig_reel_downloader.downloaders.base import (
     ResolveResult,
     UrlCandidate,
 )
+from ig_reel_downloader.downloaders.instagram import (
+    InstagramPostDownloader,
+    InstagramReelDownloader,
+    InstagramShareDownloader,
+)
 from ig_reel_downloader.downloaders.registry import DownloaderRegistry
 
 
@@ -84,6 +89,22 @@ def test_registry_raises_on_overlapping_matches_from_same_downloader() -> None:
 
     with pytest.raises(ValueError, match="Overlapping URL matches detected"):
         registry.extract_candidates("overlap text")
+
+
+@pytest.mark.parametrize("path", ["reel/ABC", "p/ABC"])
+def test_registry_ignores_direct_url_inside_share_query(path: str) -> None:
+    reel = InstagramReelDownloader()
+    post = InstagramPostDownloader()
+    share = InstagramShareDownloader(reel, post)
+    registry = DownloaderRegistry([reel, post, share])
+    outer = (
+        f"https://www.instagram.com/share/token?next=https://www.instagram.com/{path}"
+    )
+    standalone = "https://www.instagram.com/reel/OTHER"
+
+    candidates = registry.extract_candidates(f"{outer} {standalone}")
+
+    assert [candidate.url for candidate in candidates] == [outer, standalone]
 
 
 def test_registry_deduplicates_by_provider_identity() -> None:

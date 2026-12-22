@@ -16,7 +16,11 @@ from ig_reel_downloader.downloaders.base import (
     ResolveResult,
     UrlCandidate,
 )
-from ig_reel_downloader.media_fetch import MediaFetchService, _is_reusable
+from ig_reel_downloader.media_fetch import (
+    MediaFetchResult,
+    MediaFetchService,
+    _is_reusable,
+)
 from ig_reel_downloader.repository.models import MediaAsset, MediaItem
 
 
@@ -296,6 +300,246 @@ def test_legacy_x_page_cache_is_refreshed_even_when_it_has_an_asset(
     cached.metadata["x_page_metadata_version"] = X_PAGE_METADATA_VERSION
 
     assert _is_reusable(cached)
+
+
+@pytest.mark.parametrize("failure", ["provider", "exception", "identity"])
+def test_fetch_group_binds_all_request_ids_to_download_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    contexts: list[error_reporter.ErrorContext] = []
+
+    class ReportingDownloader(FakeDownloader):
+        def download(
+            self, request: ResolvedMediaRequest, context: DownloadContext
+        ) -> MediaDownloadResult:
+            if failure == "provider":
+                contexts.append(error_reporter.current_context())
+                return MediaDownloadResult(media=None, failure_reason="unknown")
+            if failure == "exception":
+                raise RuntimeError("download failed")
+            media = make_media(str(tmp_path / "other.mp4"))
+            media.provider_item_id = "OTHER"
+            return MediaDownloadResult(media=media)
+
+    def capture_log(*args: object, **kwargs: object) -> None:
+        contexts.append(error_reporter.current_context())
+
+    monkeypatch.setattr(media_fetch_module.logger, "exception", capture_log)
+    monkeypatch.setattr(media_fetch_module.logger, "error", capture_log)
+    downloader = ReportingDownloader(MediaDownloadResult(media=None))
+    repository = FakeRepository()
+    service = MediaFetchService(repository, output_dir=tmp_path)
+    first = make_candidate(downloader)
+    request = service.resolve(first, 99)
+    assert isinstance(request, ResolvedMediaRequest)
+
+    service.fetch_group([first, make_candidate(downloader)], [99, 100], request)
+
+    assert len(contexts) == 1
+    assert contexts[0].media_request_ids == (99, 100)
+    assert contexts[0].stage == (
+        "validate_identity" if failure == "identity" else "download"
+    )
+    assert [(item[0], item[1]) for item in repository.failed_requests] == [
+        (99, "unknown"),
+        (100, "unknown"),
+    ]
+
+
+@pytest.mark.parametrize("succeeded", [True, False])
+def test_group_result_attempts_all_records_after_repository_failure(
+    tmp_path: Path, succeeded: bool
+) -> None:
+    class PartlyFailingRepository(FakeRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempted: list[int] = []
+
+        def mark_media_request_succeeded(
+            self, media_request_id: int, media_item_id: str
+        ) -> None:
+            self.attempted.append(media_request_id)
+            if media_request_id == 100:
+                raise RuntimeError("failed to persist request")
+            super().mark_media_request_succeeded(media_request_id, media_item_id)
+
+        def mark_media_request_failed(
+            self,
+            media_request_id: int,
+            failure_reason: str,
+            failure_url: str,
+            provider_item_id: str | None,
+        ) -> None:
+            self.attempted.append(media_request_id)
+            if media_request_id == 100:
+                raise RuntimeError("failed to persist request")
+            super().mark_media_request_failed(
+                media_request_id, failure_reason, failure_url, provider_item_id
+            )
+
+    downloader = FakeDownloader(MediaDownloadResult(media=None))
+    repository = PartlyFailingRepository()
+    service = MediaFetchService(repository, output_dir=tmp_path)
+    candidate = make_candidate(downloader)
+    request = service.resolve(candidate, 99)
+    assert isinstance(request, ResolvedMediaRequest)
+    result = MediaFetchResult(
+        media=make_media(str(tmp_path / "media.mp4")) if succeeded else None,
+        url=candidate.url,
+        failure_reason=None if succeeded else "auth",
+    )
+
+    with pytest.raises(RuntimeError, match="failed to persist request"):
+        service.record_group_result([candidate] * 3, [99, 100, 101], request, result)
+
+    assert repository.attempted == [99, 100, 101]
+    if succeeded:
+        assert [request_id for request_id, _ in repository.succeeded_requests] == [
+            99,
+            101,
+        ]
+    else:
+        assert [request[0] for request in repository.failed_requests] == [99, 101]
+
+
+@pytest.mark.parametrize("outcome", ["downloaded", "cached", "failed"])
+def test_fetch_group_attempts_duplicates_when_first_write_fails(
+    tmp_path: Path, outcome: str
+) -> None:
+    class PartlyFailingRepository(FakeRepository):
+        def __init__(self, cached: MediaItem | None) -> None:
+            super().__init__(cached)
+            self.attempted: list[int] = []
+            self.first_error = RuntimeError("first request write failed")
+
+        def insert_media_for_request(
+            self, media_request_id: int, media: MediaItem
+        ) -> None:
+            self.attempted.append(media_request_id)
+            if media_request_id == 99:
+                raise self.first_error
+            super().insert_media_for_request(media_request_id, media)
+
+        def mark_media_request_succeeded(
+            self, media_request_id: int, media_item_id: str
+        ) -> None:
+            self.attempted.append(media_request_id)
+            if media_request_id == 99:
+                raise self.first_error
+            if media_request_id == 101:
+                raise RuntimeError("later request write failed")
+            super().mark_media_request_succeeded(media_request_id, media_item_id)
+
+        def mark_media_request_failed(
+            self,
+            media_request_id: int,
+            failure_reason: str,
+            failure_url: str,
+            provider_item_id: str | None,
+        ) -> None:
+            self.attempted.append(media_request_id)
+            if media_request_id == 99:
+                raise self.first_error
+            if media_request_id == 101:
+                raise RuntimeError("later request write failed")
+            super().mark_media_request_failed(
+                media_request_id, failure_reason, failure_url, provider_item_id
+            )
+
+    media_path = tmp_path / "downloaded.mp4"
+    media_path.write_bytes(b"video")
+    media = make_media(str(media_path))
+    downloader = FakeDownloader(
+        MediaDownloadResult(
+            media=media if outcome == "downloaded" else None,
+            failure_reason="auth" if outcome == "failed" else None,
+        )
+    )
+    repository = PartlyFailingRepository(media if outcome == "cached" else None)
+    service = MediaFetchService(repository, output_dir=tmp_path)
+    candidate = make_candidate(downloader)
+    request = service.resolve(candidate, 99)
+    assert isinstance(request, ResolvedMediaRequest)
+
+    with pytest.raises(RuntimeError, match="first request write failed") as raised:
+        service.fetch_group([candidate] * 3, [99, 100, 101], request)
+
+    assert raised.value is repository.first_error
+    assert repository.attempted == [99, 100, 101]
+    assert len(downloader.download_requests) == (0 if outcome == "cached" else 1)
+    if outcome != "failed":
+        assert repository.succeeded_requests == [(100, media.id)]
+        assert repository.inserted == ([media] if outcome == "downloaded" else [])
+    else:
+        assert [failure[0] for failure in repository.failed_requests] == [100]
+
+
+@pytest.mark.parametrize("outcome", ["downloaded", "cached", "failed"])
+def test_fetch_resolved_does_not_persist_request_outcomes(
+    tmp_path: Path, outcome: str
+) -> None:
+    class WriteFailingRepository(FakeRepository):
+        def insert_media_for_request(
+            self, media_request_id: int, media: MediaItem
+        ) -> None:
+            raise AssertionError("fetch must not persist request outcomes")
+
+        def mark_media_request_succeeded(
+            self, media_request_id: int, media_item_id: str
+        ) -> None:
+            raise AssertionError("fetch must not persist request outcomes")
+
+        def mark_media_request_failed(
+            self,
+            media_request_id: int,
+            failure_reason: str,
+            failure_url: str,
+            provider_item_id: str | None,
+        ) -> None:
+            raise AssertionError("fetch must not persist request outcomes")
+
+    media_path = tmp_path / "media.mp4"
+    media_path.write_bytes(b"video")
+    media = make_media(str(media_path))
+    downloader = FakeDownloader(
+        MediaDownloadResult(
+            media=media if outcome == "downloaded" else None,
+            failure_reason="auth" if outcome == "failed" else None,
+        )
+    )
+    repository = WriteFailingRepository(media if outcome == "cached" else None)
+    service = MediaFetchService(repository, output_dir=tmp_path)
+    candidate = make_candidate(downloader)
+    request = service.resolve(candidate, 99)
+    assert isinstance(request, ResolvedMediaRequest)
+
+    result = service.fetch_resolved(candidate, 99, request)
+
+    assert result.media == (None if outcome == "failed" else media)
+    assert result.failure_reason == ("auth" if outcome == "failed" else None)
+    assert result.newly_downloaded is (outcome == "downloaded")
+    assert len(downloader.download_requests) == (0 if outcome == "cached" else 1)
+
+
+def test_fetch_group_records_failure_for_every_resolved_duplicate(
+    tmp_path: Path,
+) -> None:
+    downloader = FakeDownloader(MediaDownloadResult(media=None, failure_reason="auth"))
+    repository = FakeRepository()
+    service = MediaFetchService(repository, output_dir=tmp_path)
+    first = make_candidate(downloader)
+    second = make_candidate(downloader)
+    request = service.resolve(first, 99)
+    assert isinstance(request, ResolvedMediaRequest)
+
+    result = service.fetch_group([first, second], [99, 100], request)
+
+    assert result.failure_reason == "auth"
+    assert len(downloader.download_requests) == 1
+    assert [(failure[0], failure[1]) for failure in repository.failed_requests] == [
+        (99, "auth"),
+        (100, "auth"),
+    ]
 
 
 def test_fetch_returns_download_failure_without_insert(tmp_path: Path) -> None:

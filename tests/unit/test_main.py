@@ -157,6 +157,7 @@ def test_main_does_not_run_migrations(monkeypatch, tmp_path: Path) -> None:
     assert [d.__class__.__name__ for d in app.registry.downloaders] == [
         "FakeDownloader",
         "FakeDownloader",
+        "InstagramShareDownloader",
         "FakeDownloader",
         "FakeDownloader",
         "FakeDownloader",
@@ -206,11 +207,31 @@ def test_build_downloaders_enables_all_by_default(
     assert [downloader.__class__.__name__ for downloader in downloaders] == [
         "InstagramReelDownloader",
         "InstagramPostDownloader",
+        "InstagramShareDownloader",
         "TikTokDownloader",
         "RedditDownloader",
         "XDownloader",
         "YouTubeDownloader",
     ]
+
+
+@pytest.mark.parametrize(
+    ("reel_enabled", "post_enabled"),
+    [("true", "false"), ("false", "true")],
+)
+def test_build_downloaders_share_resolver_uses_only_enabled_instagram_kinds(
+    monkeypatch: pytest.MonkeyPatch, reel_enabled: str, post_enabled: str
+) -> None:
+    monkeypatch.setenv("INSTAGRAM_REEL_DOWNLOADER_ENABLED", reel_enabled)
+    monkeypatch.setenv("INSTAGRAM_POST_DOWNLOADER_ENABLED", post_enabled)
+    downloaders = main_module._build_downloaders(Path("assets/cookies.txt"))
+    share = next(
+        item
+        for item in downloaders
+        if item.__class__.__name__ == "InstagramShareDownloader"
+    )
+    assert (share.reel_downloader is not None) == (reel_enabled == "true")
+    assert (share.post_downloader is not None) == (post_enabled == "true")
 
 
 def test_build_downloaders_omits_disabled_downloaders(
