@@ -10,10 +10,15 @@ from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from urllib.error import URLError
 from urllib.parse import urlparse
 
 import yt_dlp
-from yt_dlp.utils import DownloadError
+
+# The upstream Twitter extractor has no types-yt-dlp stub.
+from yt_dlp.extractor.twitter import TwitterIE  # type: ignore[import-not-found]
+from yt_dlp.networking.impersonate import ImpersonateTarget
+from yt_dlp.utils import DownloadError, ExtractorError
 
 from ig_reel_downloader.constants import X_PAGE_METADATA_VERSION
 from ig_reel_downloader.downloaders.base import (
@@ -155,13 +160,21 @@ class XDownloader:
             provider_item_id=ref.provider_item_id,
         )
         ydl_opts["format"] = X_VIDEO_FORMAT
+        ydl_opts["impersonate"] = ImpersonateTarget(client="chrome")
         ydl_opts["max_filesize"] = MAX_X_VIDEO_BYTES
         ydl_opts["progress_hooks"] = [_enforce_x_video_size]
         filepaths: list[str] = []
+        non_video = False
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info: _InfoDict = ydl.extract_info(url, download=False)
+                try:
+                    info: _InfoDict = ydl.extract_info(url, download=False)
+                except DownloadError as error:
+                    if "no video could be found" not in str(error).lower():
+                        raise
+                    non_video = True
+                    return _download_non_video_post(ydl, url, ref, context)
                 asset_infos = _video_infos(info)
                 for asset_info in asset_infos:
                     _enforce_known_x_video_size(asset_info)
@@ -199,37 +212,20 @@ class XDownloader:
             )
             return MediaDownloadResult(media=media)
         except Exception as error:
-            if _is_no_video_error(error):
-                try:
-                    return _download_non_video_post(url, ref, context)
-                except Exception as fallback_error:
-                    failure_reason = _classify_x_error(fallback_error)
-                    if failure_reason in ("auth", "blocked", "unsupported"):
-                        logger.warning(
-                            "X non-video download failed: %s (%s)",
-                            failure_reason,
-                            fallback_error,
-                        )
-                    else:
-                        logger.exception(
-                            "Unexpected X non-video download failure",
-                            extra={
-                                "event_code": "provider.x.non_video_download_unexpected"
-                            },
-                        )
-                    return MediaDownloadResult(
-                        media=None,
-                        failure_reason=failure_reason,
-                    )
-
             failure_reason = _classify_x_error(error)
-            _remove_failed_x_downloads(context.output_dir, ref, filepaths)
+            if not non_video:
+                _remove_failed_x_downloads(context.output_dir, ref, filepaths)
             if failure_reason in ("auth", "blocked", "unsupported"):
                 logger.warning(
                     "Failed to download X post from %s: %s (%s)",
                     url,
                     failure_reason,
                     error,
+                )
+            elif non_video:
+                logger.exception(
+                    "Unexpected X non-video download failure",
+                    extra={"event_code": "provider.x.non_video_download_unexpected"},
                 )
             else:
                 logger.exception(
@@ -249,33 +245,50 @@ def _video_infos(info: _InfoDict) -> list[_InfoDict]:
     return video_infos or [info]
 
 
-def _is_no_video_error(error: Exception) -> bool:
-    return (
-        isinstance(error, DownloadError)
-        and "no video could be found" in str(error).lower()
-    )
-
-
 def _download_non_video_post(
+    ydl: yt_dlp.YoutubeDL,
     url: str,
     ref: ProviderItemRef,
     context: DownloadContext,
 ) -> MediaDownloadResult:
-    page = _fetch_x_page(url)
-    metadata = _XPageMetadataParser()
-    metadata.feed(page)
+    try:
+        page = _fetch_x_page(url)
+    except URLError:
+        page = ""
+    page_metadata = _XPageMetadataParser()
+    page_metadata.feed(page)
     full_text = _extract_x_full_text(page, ref.provider_item_id)
-    description = full_text or metadata.description
-    if not description and not metadata.image_urls:
-        return MediaDownloadResult(media=None, failure_reason="unsupported")
+    description = full_text or page_metadata.description
+    image_urls = page_metadata.image_urls
+    title = page_metadata.title
+    engagement_metadata = _extract_x_engagement_metadata(page, ref.provider_item_id)
+
+    if not description and not image_urls:
+        status = _extract_x_status(ydl, ref.provider_item_id)
+        full_text = _x_status_text(status.get("full_text"))
+        description = full_text or _x_status_text(status.get("text"))
+        user = status.get("user")
+        if isinstance(user, Mapping):
+            title = _x_status_text(user.get("name")) or title
+        image_urls = _x_status_photo_urls(status)
+        for source, target in (
+            ("favorite_count", "like_count"),
+            ("retweet_count", "repost_count"),
+            ("reply_count", "comment_count"),
+            ("view_count", "view_count"),
+        ):
+            if (count := optional_nonnegative_int(status.get(source))) is not None:
+                engagement_metadata[target] = count
+        if not description and not image_urls:
+            return MediaDownloadResult(media=None, failure_reason="unsupported")
 
     scoped_dir = (
         context.output_dir / ref.provider / ref.media_kind / ref.provider_item_id
     )
-    if metadata.image_urls:
+    if image_urls:
         scoped_dir.mkdir(parents=True, exist_ok=True)
     assets = []
-    for index, image_url in enumerate(metadata.image_urls):
+    for index, image_url in enumerate(image_urls):
         extension = _image_extension(image_url)
         filepath = scoped_dir / f"image-{index}.{extension}"
         _download_image_file(image_url, filepath)
@@ -287,7 +300,6 @@ def _download_non_video_post(
             )
         )
 
-    engagement_metadata = _extract_x_engagement_metadata(page, ref.provider_item_id)
     if not engagement_metadata:
         logger.warning("Could not extract engagement counts from X post %s", url)
 
@@ -299,7 +311,7 @@ def _download_non_video_post(
             media_kind=ref.media_kind,
             provider_item_id=ref.provider_item_id,
             original_url=url,
-            title=metadata.title,
+            title=title,
             description=description,
             metadata={
                 **engagement_metadata,
@@ -312,6 +324,33 @@ def _download_non_video_post(
             updated_at=now,
         )
     )
+
+
+def _extract_x_status(ydl: yt_dlp.YoutubeDL, post_id: str) -> Mapping[str, object]:
+    # The public extractor reports no video for photos and text without
+    # returning the post metadata. Reuse its session for the raw GraphQL data.
+    return cast("Mapping[str, object]", TwitterIE(ydl)._extract_status(post_id))
+
+
+def _x_status_text(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _x_status_photo_urls(status: Mapping[str, object]) -> list[str]:
+    entities = status.get("extended_entities")
+    media = entities.get("media") if isinstance(entities, Mapping) else None
+    if not isinstance(media, list):
+        return []
+    urls = []
+    for item in media:
+        if not isinstance(item, Mapping) or item.get("type") != "photo":
+            raise UnsupportedXMediaError("Unexpected media in X non-video metadata")
+        url = item.get("media_url_https")
+        if not isinstance(url, str) or not _is_x_post_image_url(url):
+            raise UnsupportedXMediaError("X photo URL is not on the allowed CDN")
+        if url not in urls:
+            urls.append(url)
+    return urls
 
 
 def _enforce_known_x_video_size(info: Mapping[str, Any]) -> None:
@@ -533,7 +572,7 @@ def _extract_x_engagement_metadata(page: str, post_id: str) -> dict[str, int]:
 def _classify_x_error(error: Exception) -> DownloadFailureReason:
     if isinstance(error, UnsupportedXMediaError) or _is_x_video_too_large_error(error):
         return "unsupported"
-    if isinstance(error, DownloadError):
+    if isinstance(error, DownloadError | ExtractorError):
         message = str(error).lower()
         if any(marker in message for marker in X_BLOCK_MARKERS):
             return "blocked"

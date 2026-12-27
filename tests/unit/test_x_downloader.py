@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
+from yt_dlp.networking.impersonate import ImpersonateTarget
 from yt_dlp.utils import DownloadError
 
 from ig_reel_downloader.constants import X_PAGE_METADATA_VERSION
@@ -116,6 +118,7 @@ def test_x_download_maps_single_video(
                     tmp_path / "x" / "post" / "1891234567890123456" / "%(id)s.%(ext)s"
                 ),
                 "format": X_VIDEO_FORMAT,
+                "impersonate": ImpersonateTarget(client="chrome"),
                 "quiet": True,
                 "max_filesize": MAX_X_VIDEO_BYTES,
             }
@@ -676,6 +679,129 @@ def test_x_download_maps_text_only_post_with_full_hydration_text(
     assert result.media.metadata["text_only"] is True
     assert result.media.metadata["description_complete"] is True
     assert result.media.metadata["x_page_metadata_version"] == X_PAGE_METADATA_VERSION
+
+
+@pytest.mark.parametrize("with_photos", [True, False])
+def test_x_recovers_post_from_structured_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    with_photos: bool,
+) -> None:
+    photo_urls = (
+        [
+            "https://pbs.twimg.com/media/first.jpg",
+            "https://pbs.twimg.com/media/second.png",
+        ]
+        if with_photos
+        else []
+    )
+
+    def no_video(_ydl: object, url: str, download: bool) -> None:
+        raise DownloadError("No video could be found in this tweet")
+
+    def unavailable_page(url: str) -> str:
+        if with_photos:
+            return "<html>Application shell</html>"
+        raise HTTPError(url, 403, "Forbidden", None, None)
+
+    def load_status(_extractor: object, post_id: str) -> dict[str, object]:
+        assert post_id == "123"
+        status: dict[str, object] = {
+            "full_text": "Complete post text\nwith a second line",
+            "text": "Truncated text",
+            "user": {"name": "Alice"},
+            "favorite_count": "42",
+            "retweet_count": 0,
+        }
+        if photo_urls:
+            status["extended_entities"] = {
+                "media": [
+                    {"type": "photo", "media_url_https": url}
+                    for url in [*photo_urls, photo_urls[0]]
+                ]
+            }
+        return status
+
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x.yt_dlp.YoutubeDL.extract_info", no_video
+    )
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x.TwitterIE._extract_status", load_status
+    )
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x._fetch_x_page", unavailable_page
+    )
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x._download_image_file",
+        lambda url, path: path.write_text(url),
+    )
+    downloader = XDownloader()
+    request = ResolvedMediaRequest(
+        url="https://x.com/alice/status/123",
+        downloader=downloader,
+        provider_item_ref=ProviderItemRef("x", "post", "123"),
+    )
+
+    result = downloader.download(request, DownloadContext(output_dir=tmp_path))
+
+    assert result.failure_reason is None
+    assert result.media is not None
+    assert result.media.title == "Alice"
+    assert result.media.description == "Complete post text\nwith a second line"
+    assert result.media.metadata == {
+        "like_count": 42,
+        "repost_count": 0,
+        "text_only": not with_photos,
+        "description_complete": True,
+        "x_page_metadata_version": X_PAGE_METADATA_VERSION,
+    }
+    assert [asset.asset_type for asset in result.media.assets] == ["image"] * len(
+        photo_urls
+    )
+    assert [Path(asset.filepath).read_text() for asset in result.media.assets] == (
+        photo_urls
+    )
+
+
+def test_x_rejects_structured_photo_outside_cdn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def no_video(_ydl: object, url: str, download: bool) -> None:
+        raise DownloadError("No video could be found in this tweet")
+
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x.yt_dlp.YoutubeDL.extract_info", no_video
+    )
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x.TwitterIE._extract_status",
+        lambda _extractor, _post_id: {
+            "full_text": "Photo post",
+            "extended_entities": {
+                "media": [
+                    {"type": "photo", "media_url_https": "https://example.com/photo"}
+                ]
+            },
+        },
+    )
+
+    def unexpected_download(url: str, filepath: Path) -> None:
+        pytest.fail(f"unexpected request for {url}")
+
+    monkeypatch.setattr("ig_reel_downloader.downloaders.x._fetch_x_page", lambda _: "")
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x._download_image_file", unexpected_download
+    )
+    downloader = XDownloader()
+    request = ResolvedMediaRequest(
+        url="https://x.com/alice/status/123",
+        downloader=downloader,
+        provider_item_ref=ProviderItemRef("x", "post", "123"),
+    )
+
+    result = downloader.download(request, DownloadContext(output_dir=tmp_path))
+
+    assert result.media is None
+    assert result.failure_reason == "unsupported"
 
 
 def test_x_full_text_supports_escaped_relay_payload() -> None:
