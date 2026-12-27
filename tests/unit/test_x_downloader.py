@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
+from yt_dlp.networking.impersonate import ImpersonateTarget
 from yt_dlp.utils import DownloadError
 
 from ig_reel_downloader.constants import X_PAGE_METADATA_VERSION
@@ -20,7 +22,13 @@ from ig_reel_downloader.downloaders.x import (
     _extract_x_engagement_metadata,
     _extract_x_full_text,
     _is_allowed_x_image_url,
+    _XPostIE,
 )
+
+
+class StubYoutubeDL:
+    def add_info_extractor(self, extractor: object) -> None:
+        pass
 
 
 @pytest.mark.parametrize(
@@ -104,7 +112,7 @@ def test_x_download_maps_single_video(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             options_without_hooks = dict(options)
             progress_hooks = options_without_hooks.pop("progress_hooks")
@@ -116,6 +124,7 @@ def test_x_download_maps_single_video(
                     tmp_path / "x" / "post" / "1891234567890123456" / "%(id)s.%(ext)s"
                 ),
                 "format": X_VIDEO_FORMAT,
+                "impersonate": ImpersonateTarget(client="chrome"),
                 "quiet": True,
                 "max_filesize": MAX_X_VIDEO_BYTES,
             }
@@ -188,7 +197,7 @@ def test_x_download_maps_multiple_videos(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             pass
 
@@ -247,7 +256,7 @@ def test_x_rejects_video_with_known_size_over_100_mb(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             assert options["max_filesize"] == MAX_X_VIDEO_BYTES
 
@@ -292,7 +301,7 @@ def test_x_rejects_unknown_video_size_before_download(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             pass
 
@@ -334,7 +343,7 @@ def test_x_rejects_silently_skipped_video_download(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             pass
 
@@ -379,7 +388,7 @@ def test_x_stops_video_crossing_100_mb_and_removes_partial_file(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             progress_hooks = options["progress_hooks"]
             assert isinstance(progress_hooks, list)
@@ -429,7 +438,7 @@ def test_x_removes_completed_outputs_when_multi_video_post_exceeds_limit(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             pass
 
@@ -530,7 +539,7 @@ def test_x_download_falls_back_to_post_images(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             pass
 
@@ -607,7 +616,7 @@ def test_x_download_maps_text_only_post_with_full_hydration_text(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             pass
 
@@ -676,6 +685,203 @@ def test_x_download_maps_text_only_post_with_full_hydration_text(
     assert result.media.metadata["text_only"] is True
     assert result.media.metadata["description_complete"] is True
     assert result.media.metadata["x_page_metadata_version"] == X_PAGE_METADATA_VERSION
+
+
+@pytest.mark.parametrize(
+    ("page_failure", "with_photos", "has_note"),
+    [("shell", True, False), ("timeout", False, True), ("403", False, False)],
+)
+def test_x_recovers_post_from_structured_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    page_failure: str,
+    with_photos: bool,
+    has_note: bool,
+) -> None:
+    photo_urls = (
+        [
+            "https://pbs.twimg.com/media/first.jpg",
+            "https://pbs.twimg.com/media/second.png",
+        ]
+        if with_photos
+        else []
+    )
+
+    lookups = []
+
+    def unavailable_page(url: str) -> str:
+        if page_failure == "shell":
+            return "<html>Application shell</html>"
+        if page_failure == "timeout":
+            raise TimeoutError("page read timed out")
+        raise HTTPError(url, 403, "Forbidden", None, None)
+
+    def load_status(
+        _extractor: object, endpoint: str, post_id: str
+    ) -> dict[str, object]:
+        lookups.append(post_id)
+        status: dict[str, object] = {
+            "full_text": "Legacy preview",
+            "favorite_count": "42",
+            "retweet_count": 0,
+        }
+        if photo_urls:
+            status["extended_entities"] = {
+                "media": [
+                    {"type": "photo", "media_url_https": url}
+                    for url in [*photo_urls, photo_urls[0]]
+                ]
+            }
+        tweet: dict[str, object] = {
+            "__typename": "Tweet",
+            "legacy": status,
+            "core": {"user_results": {"result": {"legacy": {"name": "Alice"}}}},
+        }
+        if has_note:
+            tweet["note_tweet"] = {
+                "note_tweet_results": {
+                    "result": {"text": "Full post\nwith a second line"}
+                }
+            }
+            tweet = {"__typename": "TweetWithVisibilityResults", "tweet": tweet}
+        return {"tweetResult": {"result": tweet}}
+
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x.TwitterIE._call_graphql_api", load_status
+    )
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x._fetch_x_page", unavailable_page
+    )
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x._download_image_file",
+        lambda url, path: path.write_text(url),
+    )
+    downloader = XDownloader()
+    request = ResolvedMediaRequest(
+        url="https://x.com/alice/status/123",
+        downloader=downloader,
+        provider_item_ref=ProviderItemRef("x", "post", "123"),
+    )
+
+    result = downloader.download(request, DownloadContext(output_dir=tmp_path))
+
+    assert result.failure_reason is None
+    assert result.media is not None
+    assert result.media.title == "Alice"
+    assert result.media.description == (
+        "Full post\nwith a second line" if has_note else "Legacy preview"
+    )
+    assert lookups == ["123"]
+    assert result.media.metadata == {
+        "like_count": 42,
+        "repost_count": 0,
+        "text_only": not with_photos,
+        **({"description_complete": True} if has_note else {}),
+        "x_page_metadata_version": X_PAGE_METADATA_VERSION,
+    }
+    assert [asset.asset_type for asset in result.media.assets] == ["image"] * len(
+        photo_urls
+    )
+    assert [Path(asset.filepath).read_text() for asset in result.media.assets] == (
+        photo_urls
+    )
+
+
+@pytest.mark.parametrize("is_public", [True, False])
+def test_x_recovers_only_anonymously_visible_metadata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, is_public: bool
+) -> None:
+    cookiefile = tmp_path / "cookies.txt"
+    cookiefile.write_text(
+        "# Netscape HTTP Cookie File\n.x.com\tTRUE\t/\tTRUE\t0\tauth_token\tstub\n"
+    )
+    lookups = []
+
+    def load_status(
+        extractor: _XPostIE, endpoint: str, post_id: str
+    ) -> dict[str, object]:
+        authenticated = extractor.is_logged_in
+        lookups.append(authenticated)
+        if not authenticated and not is_public:
+            tweet: dict[str, object] = {
+                "__typename": "TweetUnavailable",
+                "reason": "Protected",
+            }
+        else:
+            tweet = {
+                "__typename": "Tweet",
+                "legacy": {
+                    "full_text": "Account-only metadata"
+                    if authenticated
+                    else "Public post"
+                },
+            }
+        return {"tweetResult": {"result": tweet}}
+
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x.TwitterIE._call_graphql_api", load_status
+    )
+    monkeypatch.setattr("ig_reel_downloader.downloaders.x._fetch_x_page", lambda _: "")
+    downloader = XDownloader(cookie_filepath=cookiefile)
+    request = ResolvedMediaRequest(
+        url="https://x.com/alice/status/123",
+        downloader=downloader,
+        provider_item_ref=ProviderItemRef("x", "post", "123"),
+    )
+
+    result = downloader.download(request, DownloadContext(output_dir=tmp_path))
+
+    assert lookups == [True, False]
+    if is_public:
+        assert result.media is not None
+        assert result.media.description == "Public post"
+    else:
+        assert result.media is None
+
+
+def test_x_rejects_structured_photo_outside_cdn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x.TwitterIE._call_graphql_api",
+        lambda _extractor, _endpoint, _post_id: {
+            "tweetResult": {
+                "result": {
+                    "__typename": "Tweet",
+                    "legacy": {
+                        "full_text": "Photo post",
+                        "extended_entities": {
+                            "media": [
+                                {
+                                    "type": "photo",
+                                    "media_url_https": "https://example.com/photo",
+                                }
+                            ]
+                        },
+                    },
+                }
+            }
+        },
+    )
+
+    def unexpected_download(url: str, filepath: Path) -> None:
+        pytest.fail(f"unexpected request for {url}")
+
+    monkeypatch.setattr("ig_reel_downloader.downloaders.x._fetch_x_page", lambda _: "")
+    monkeypatch.setattr(
+        "ig_reel_downloader.downloaders.x._download_image_file", unexpected_download
+    )
+    downloader = XDownloader()
+    request = ResolvedMediaRequest(
+        url="https://x.com/alice/status/123",
+        downloader=downloader,
+        provider_item_ref=ProviderItemRef("x", "post", "123"),
+    )
+
+    result = downloader.download(request, DownloadContext(output_dir=tmp_path))
+
+    assert result.media is None
+    assert result.failure_reason == "unsupported"
 
 
 def test_x_full_text_supports_escaped_relay_payload() -> None:
@@ -777,7 +983,7 @@ def test_x_download_normalizes_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    class FakeYoutubeDL:
+    class FakeYoutubeDL(StubYoutubeDL):
         def __init__(self, options: dict[str, object]) -> None:
             pass
 
