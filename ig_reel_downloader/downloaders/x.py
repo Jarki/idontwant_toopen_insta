@@ -60,6 +60,7 @@ MAX_X_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_X_PAGE_BYTES = 2 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
 X_IMAGE_HOSTS = {"pbs.twimg.com"}
+_X_CHROME = ImpersonateTarget(client="chrome")
 X_TOO_LARGE_MARKER = "x video exceeds the 100 mb size limit"
 X_BLOCK_MARKERS = (
     "ip address is blocked from accessing this post",
@@ -160,7 +161,7 @@ class XDownloader:
             provider_item_id=ref.provider_item_id,
         )
         ydl_opts["format"] = X_VIDEO_FORMAT
-        ydl_opts["impersonate"] = ImpersonateTarget(client="chrome")
+        ydl_opts["impersonate"] = _X_CHROME
         ydl_opts["max_filesize"] = MAX_X_VIDEO_BYTES
         ydl_opts["progress_hooks"] = [_enforce_x_video_size]
         filepaths: list[str] = []
@@ -168,13 +169,15 @@ class XDownloader:
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                extractor = _XPostIE(ref.provider_item_id)
+                ydl.add_info_extractor(extractor)
                 try:
                     info: _InfoDict = ydl.extract_info(url, download=False)
                 except DownloadError as error:
                     if "no video could be found" not in str(error).lower():
                         raise
                     non_video = True
-                    return _download_non_video_post(ydl, url, ref, context)
+                    return _download_non_video_post(extractor, url, ref, context)
                 asset_infos = _video_infos(info)
                 for asset_info in asset_infos:
                     _enforce_known_x_video_size(asset_info)
@@ -246,14 +249,14 @@ def _video_infos(info: _InfoDict) -> list[_InfoDict]:
 
 
 def _download_non_video_post(
-    ydl: yt_dlp.YoutubeDL,
+    extractor: _XPostIE,
     url: str,
     ref: ProviderItemRef,
     context: DownloadContext,
 ) -> MediaDownloadResult:
     try:
         page = _fetch_x_page(url)
-    except URLError:
+    except (URLError, TimeoutError):
         page = ""
     page_metadata = _XPageMetadataParser()
     page_metadata.feed(page)
@@ -264,9 +267,13 @@ def _download_non_video_post(
     engagement_metadata = _extract_x_engagement_metadata(page, ref.provider_item_id)
 
     if not description and not image_urls:
-        status = _extract_x_status(ydl, ref.provider_item_id)
-        full_text = _x_status_text(status.get("full_text"))
-        description = full_text or _x_status_text(status.get("text"))
+        status = extractor.public_status()
+        full_text = _x_status_text(status.get("_x_note_text"))
+        description = (
+            full_text
+            or _x_status_text(status.get("full_text"))
+            or _x_status_text(status.get("text"))
+        )
         user = status.get("user")
         if isinstance(user, Mapping):
             title = _x_status_text(user.get("name")) or title
@@ -326,10 +333,66 @@ def _download_non_video_post(
     )
 
 
-def _extract_x_status(ydl: yt_dlp.YoutubeDL, post_id: str) -> Mapping[str, object]:
-    # The public extractor reports no video for photos and text without
-    # returning the post metadata. Reuse its session for the raw GraphQL data.
-    return cast("Mapping[str, object]", TwitterIE(ydl)._extract_status(post_id))
+class _XPostIE(TwitterIE):
+    """Capture non-video metadata the normal yt-dlp result does not expose."""
+
+    def __init__(self, post_id: str) -> None:
+        super().__init__()
+        self._post_id = post_id
+        self._anonymous_status: Mapping[str, object] | None = None
+        self._authenticated_lookup = False
+
+    @classmethod
+    def ie_key(cls) -> str:
+        return cast("str", TwitterIE.ie_key())
+
+    def _extract_status(self, twid: str) -> Mapping[str, object]:
+        authenticated = self.is_logged_in
+        status = cast("Mapping[str, object]", super()._extract_status(twid))
+        if twid == self._post_id:
+            self._authenticated_lookup = authenticated
+            self._anonymous_status = None if authenticated else status
+        return status
+
+    def _graphql_to_legacy(self, data: object, twid: str) -> dict[str, Any]:
+        status = cast("dict[str, Any]", super()._graphql_to_legacy(data, twid))
+        if twid != self._post_id:
+            return status
+        tweet = _x_field(data, "tweetResult", "result")
+        if _x_field(tweet, "__typename") == "TweetWithVisibilityResults":
+            tweet = _x_field(tweet, "tweet")
+        selected = status
+        if isinstance(retweet := status.get("retweeted_status"), dict) and retweet:
+            tweet = _x_field(tweet, "legacy", "retweeted_status_result", "result")
+            selected = retweet
+        note = _x_status_text(
+            _x_field(tweet, "note_tweet", "note_tweet_results", "result", "text")
+        )
+        if note is not None:
+            selected["_x_note_text"] = note
+        return status
+
+    def public_status(self) -> Mapping[str, object]:
+        if self._anonymous_status is not None:
+            return self._anonymous_status
+        if not self._authenticated_lookup:
+            return {}
+
+        # Non-video results are shared across Telegram chats. Never return
+        # metadata from a lookup that used the bot's X account.
+        with yt_dlp.YoutubeDL({"quiet": True, "impersonate": _X_CHROME}) as ydl:
+            anonymous = _XPostIE(self._post_id)
+            ydl.add_info_extractor(anonymous)
+            anonymous._extract_status(self._post_id)
+            return anonymous._anonymous_status or {}
+
+
+def _x_field(value: object, *keys: str) -> object:
+    for key in keys:
+        if not isinstance(value, Mapping):
+            return None
+        value = value.get(key)
+    return value
 
 
 def _x_status_text(value: object) -> str | None:
