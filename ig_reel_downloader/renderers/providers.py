@@ -76,6 +76,12 @@ class RedditMediaRenderer(BaseMediaRenderer):
         return segments
 
 
+class SoundCloudMediaRenderer(BaseMediaRenderer):
+    def title(self, media: MediaItem) -> str:
+        # The audio player already displays the title and performer.
+        return media.original_url
+
+
 class XMediaRenderer(BaseMediaRenderer):
     def title(self, media: MediaItem) -> str:
         title = super().title(media)

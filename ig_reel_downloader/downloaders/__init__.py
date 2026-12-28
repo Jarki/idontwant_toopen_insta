@@ -14,6 +14,7 @@ from .base import (
 from .instagram import InstagramPostDownloader, InstagramReelDownloader
 from .reddit import RedditDownloader
 from .registry import DownloaderRegistry
+from .soundcloud import SoundCloudDownloader
 from .tiktok import TikTokDownloader
 from .x import XDownloader
 from .youtube import YouTubeDownloader
@@ -32,6 +33,7 @@ __all__ = [
     "ResolveResult",
     "ResolvedMediaRequest",
     "ResolvedUrlMatch",
+    "SoundCloudDownloader",
     "TikTokDownloader",
     "UrlCandidate",
     "UrlMatch",

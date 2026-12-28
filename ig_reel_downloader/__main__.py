@@ -112,6 +112,12 @@ def _build_downloaders(
                 cookie_filepath=cookie_filepath
             )
         )
+    if _get_bool_env("SOUNDCLOUD_DOWNLOADER_ENABLED", True):
+        downloaders.append(
+            ig_reel_downloader.downloaders.SoundCloudDownloader(
+                cookie_filepath=cookie_filepath
+            )
+        )
     return downloaders
 
 

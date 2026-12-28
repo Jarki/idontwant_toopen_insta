@@ -7,6 +7,7 @@ from .models import RenderConstraints, RenderedItem
 from .providers import (
     InstagramMediaRenderer,
     RedditMediaRenderer,
+    SoundCloudMediaRenderer,
     TikTokMediaRenderer,
     XMediaRenderer,
     YouTubeMediaRenderer,
@@ -48,6 +49,7 @@ def default_renderer_registry() -> RendererRegistry:
     registry.register("tiktok", "video", tiktok)
     registry.register("tiktok", "photo", tiktok)
     registry.register("reddit", "post", RedditMediaRenderer())
+    registry.register("soundcloud", "track", SoundCloudMediaRenderer())
     registry.register("x", "post", XMediaRenderer())
     youtube = YouTubeMediaRenderer()
     registry.register("youtube", "short", youtube)

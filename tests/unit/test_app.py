@@ -1831,12 +1831,13 @@ def test_stats_command_shows_request_outcome_breakdown(
 ) -> None:
     repository = FakeRepository()
     repository.user_stats = ChatUserStats(
-        requested=6,
-        delivered=3,
+        requested=7,
+        delivered=4,
         delivery_failed=1,
         download_failed=2,
         delivered_by_type=[
             MediaTypeCount(provider="instagram", media_kind="reel", count=2),
+            MediaTypeCount(provider="soundcloud", media_kind="track", count=1),
             MediaTypeCount(provider="tiktok", media_kind="video", count=1),
         ],
     )
@@ -1852,11 +1853,12 @@ def test_stats_command_shows_request_outcome_breakdown(
         "\n"
         "🎞️ Delivered by type\n"
         "• Instagram reel: 2\n"
+        "• SoundCloud track: 1\n"
         "• TikTok video: 1\n"
         "\n"
         "📈 Request outcomes\n"
-        "📨 Requested: 6\n"
-        "✅ Delivered: 3\n"
+        "📨 Requested: 7\n"
+        "✅ Delivered: 4\n"
         "⚠️ Failed delivery: 1\n"
         "❌ Failed download: 2"
     ]

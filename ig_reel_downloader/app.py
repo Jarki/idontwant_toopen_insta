@@ -46,7 +46,9 @@ _FETCH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 
 def _duration_summary(media: models.MediaItem) -> str:
     durations = [
-        f"{a.duration_seconds or '?'}s" for a in media.assets if a.asset_type == "video"
+        f"{a.duration_seconds or '?'}s"
+        for a in media.assets
+        if a.asset_type in {"audio", "video"}
     ]
     return ", ".join(durations) if durations else "no video"
 
@@ -64,6 +66,7 @@ def _media_type_name(provider: str, media_kind: str) -> str:
     provider_names = {
         "instagram": "Instagram",
         "reddit": "Reddit",
+        "soundcloud": "SoundCloud",
         "tiktok": "TikTok",
         "x": "X",
         "youtube": "YouTube",

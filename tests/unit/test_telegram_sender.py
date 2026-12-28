@@ -3,10 +3,12 @@ import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
-from telegram import InputMediaVideo
+from telegram import Bot, Chat, InputMediaVideo
 from telegram.error import BadRequest, TimedOut
+from telegram.request import BaseRequest
 
 from ig_reel_downloader.renderers import (
     RenderedItem,
@@ -125,6 +127,80 @@ async def _send_media(
         registry.render(media, TELEGRAM_RENDER_CONSTRAINTS) for media in media_items
     ]
     return await sender.send(update, rendered_items)
+
+
+@pytest.mark.parametrize(
+    "extension,field", [("mp3", "audio"), ("m4a", "audio"), ("flac", "document")]
+)
+def test_soundcloud_upload_and_file_id_reuse(
+    tmp_path: Path, extension: str, field: str
+) -> None:
+    path = tmp_path / f"123.{extension}"
+    path.write_bytes(b"original audio")
+    asset = MediaAsset(
+        asset_index=0, asset_type="audio", filepath=str(path), duration_seconds=151.8
+    )
+    media = make_media(
+        str(path), assets=[asset], description=None, title="Test / Track"
+    )
+    media.provider = "soundcloud"
+    media.media_kind = "track"
+    media.original_url = "https://soundcloud.com/artist/test-track"
+    media.metadata = (
+        {"artist": "Artist", "uploader": "Label"}
+        if extension != "m4a"
+        else {"uploader": "Label"}
+    )
+    performer = "Label" if extension == "m4a" else "Artist"
+    transport = AsyncMock(spec=BaseRequest)
+    response = {
+        "message_id": 1,
+        "date": 100,
+        "chat": {"id": 1, "type": "private"},
+        field: {"file_id": "new-id", "file_unique_id": "unique", "duration": 152},
+    }
+    transport.post.side_effect = [BadRequest("expired file ID"), response, response]
+    chat = Chat(id=1, type="private")
+    chat.set_bot(Bot("123:offline", request=transport, get_updates_request=transport))
+    sender = TelegramMediaSender(120, 30)
+    asset.telegram_file_id = "expired-id"
+
+    (result,) = asyncio.run(_send_media(sender, FakeUpdate(chat), [media]))
+
+    assert result.telegram_file_ids == {0: "new-id"}
+    retry = transport.post.await_args_list[1].kwargs
+    assert retry["url"].endswith("/sendAudio" if field == "audio" else "/sendDocument")
+    assert (retry["write_timeout"], retry["read_timeout"]) == (120, 30)
+    data = retry["request_data"]
+    assert data.multipart_data[field][:2] == (
+        f"{performer} - Test _ Track.{extension}",
+        b"original audio",
+    )
+    assert data.parameters["caption"] == media.original_url
+    if field == "audio":
+        assert data.parameters["title"] == media.title
+        assert data.parameters["performer"] == performer
+        assert data.parameters["duration"] == 152
+
+    asset.telegram_file_id = result.telegram_file_ids[0]
+    asyncio.run(_send_media(sender, FakeUpdate(chat), [media]))
+    cached = transport.post.await_args.kwargs["request_data"]
+    assert not cached.contains_files
+    assert cached.parameters[field] == "new-id"
+
+
+def test_sender_rejects_audio_in_photo_group() -> None:
+    media = make_media(
+        "unused",
+        assets=[
+            MediaAsset(asset_index=0, asset_type="audio", filepath="track.mp3"),
+            MediaAsset(asset_index=1, asset_type="image", filepath="cover.jpg"),
+        ],
+    )
+    with pytest.raises(ValueError, match="single attachment"):
+        asyncio.run(
+            _send_media(TelegramMediaSender(120, 30), FakeUpdate(FakeChat()), [media])
+        )
 
 
 def test_sender_sends_single_video_with_current_caption(tmp_path: Path) -> None:

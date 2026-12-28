@@ -1,6 +1,6 @@
 # Instagram Reel Downloader
 
-This is a Telegram bot that downloads videos and photo posts from supported social links.
+This Telegram bot downloads videos, photo posts, and music from supported social links.
 
 ## Installation
 
@@ -50,10 +50,19 @@ Send a supported link to the bot and it will download the media when supported:
 - X (formerly Twitter) posts, including text, photos, and video
 - YouTube Shorts
 - Normal YouTube videos under 60 seconds
+- SoundCloud tracks with original downloads enabled by the creator
 
 X videos larger than 100 MB, or whose size cannot be determined, are rejected before download.
 
 TikTok photos are sent individually or as albums, without background music.
+
+For music, send a single `https://soundcloud.com/artist/track` link or an
+`https://on.soundcloud.com/…` share link. The bot sends the original upload
+without re-encoding. MP3 and M4A play in Telegram's music player with title and
+artist; other formats such as FLAC and WAV are sent as files. SoundCloud may
+require a signed-in session for original downloads; use the optional
+`assets/cookies.txt` above. The bot skips playlists, stream-only tracks, previews,
+and originals over Telegram's 50 MB upload limit rather than lowering quality.
 
 Usage totals are available through Telegram commands:
 
@@ -73,6 +82,7 @@ boolean environment variable:
 - `REDDIT_DOWNLOADER_ENABLED`
 - `X_DOWNLOADER_ENABLED`
 - `YOUTUBE_DOWNLOADER_ENABLED`
+- `SOUNDCLOUD_DOWNLOADER_ENABLED`
 
 Accepted values are `true`/`false`, `1`/`0`, `yes`/`no`, and `on`/`off`. When a
 downloader is disabled, the bot ignores its URLs without replying. The manually
