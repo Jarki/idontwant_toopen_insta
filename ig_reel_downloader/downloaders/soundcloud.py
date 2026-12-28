@@ -155,10 +155,23 @@ class SoundCloudDownloader:
             ),
             None,
         )
-        if not track_id.isdecimal() or not original:
+        if not track_id.isdecimal():
             return ResolveResult(request=None, failure_reason="unsupported")
+        if not original:
+            return ResolveResult(
+                request=None,
+                failure_reason="unsupported",
+                user_notice=(
+                    "The original file isn't available to download from SoundCloud. "
+                    "Try a track with “Download file” enabled."
+                ),
+            )
         if (original.get("filesize") or 0) > FileSizeLimit.FILESIZE_UPLOAD:
-            return ResolveResult(request=None, failure_reason="unsupported")
+            return ResolveResult(
+                request=None,
+                failure_reason="unsupported",
+                user_notice="The original SoundCloud file exceeds Telegram's 50 MB upload limit.",
+            )
         return ResolveResult(
             request=ResolvedMediaRequest(
                 url=url,

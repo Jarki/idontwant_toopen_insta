@@ -173,6 +173,8 @@ def test_unavailable_or_oversized_original_does_not_fall_back_to_stream(
     result = downloader.resolve(downloader.extract_candidates(TRACK_URL)[0])
     assert result.request is None
     assert result.failure_reason == "unsupported"
+    assert result.user_notice is not None
+    assert ("50 MB" if "size" in changes else "Download file") in result.user_notice
 
 
 def test_rate_limit_is_reported_as_blocked(monkeypatch: pytest.MonkeyPatch) -> None:

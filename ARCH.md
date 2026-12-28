@@ -140,7 +140,7 @@ For each text message:
    - An invalid stored ID falls back to uploading the local file and refreshes the stored ID.
    - Each post retains its own caption rather than being flattened into a media group with unrelated posts.
    - Requests are marked delivered only after Telegram confirms the send.
-7. Download, rendering, and upload-timeout failures remain silent in Telegram while ordinary logging and request outcome persistence continue. Successful items from the same message are still delivered.
+7. Failures are logged and recorded without interrupting successful items from the same message. For a single SoundCloud track in a private chat, the bot explains when the original is unavailable or known to exceed the upload limit. Other download, rendering, and upload-timeout failures remain silent.
 
 ### Quiet-skip behavior
 

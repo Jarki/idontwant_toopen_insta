@@ -27,6 +27,7 @@ class MediaFetchResult:
     failure_reason: DownloadFailureReason | None = None
     skipped: bool = False
     newly_downloaded: bool = False
+    user_notice: str | None = None
 
 
 class MediaFetchService:
@@ -117,6 +118,7 @@ class MediaFetchService:
                 media=None,
                 url=result_url,
                 failure_reason=failure_reason,
+                user_notice=resolve_result.user_notice,
             )
 
         return resolve_result.request

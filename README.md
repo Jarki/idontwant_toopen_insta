@@ -61,8 +61,9 @@ For music, send a single `https://soundcloud.com/artist/track` link or an
 without re-encoding. MP3 and M4A play in Telegram's music player with title and
 artist; other formats such as FLAC and WAV are sent as files. SoundCloud may
 require a signed-in session for original downloads; use the optional
-`assets/cookies.txt` above. The bot skips playlists, stream-only tracks, previews,
-and originals over Telegram's 50 MB upload limit rather than lowering quality.
+`assets/cookies.txt` above. Playlists and previews aren't supported. If you send
+one track in a private chat, the bot tells you when the original is unavailable
+or exceeds Telegram's 50 MB upload limit. Group chats stay quiet.
 
 Usage totals are available through Telegram commands:
 

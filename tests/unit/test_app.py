@@ -11,20 +11,23 @@ import urllib.error
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from ig_reel_downloader import app as app_module
 from ig_reel_downloader.downloaders import (
     DownloadContext,
+    DownloaderRegistry,
     DownloadFailureReason,
     MediaDownloadResult,
     ProviderItemRef,
     ResolvedMediaRequest,
     ResolveResult,
+    SoundCloudDownloader,
     UrlCandidate,
     instagram as instagram_module,
+    soundcloud,
 )
 from ig_reel_downloader.media_fetch import MediaFetchResult, MediaFetchService
 from ig_reel_downloader.renderers import (
@@ -1948,6 +1951,52 @@ def test_message_handler_records_and_processes_userless_request(
     assert fetch_service.repository.inserted_requests[0].telegram_user_id is None
     assert fetch_service.media_request_ids == [100]
     assert sender.media_items == [[media]]
+
+
+@pytest.mark.parametrize("chat_type", ["private", "supergroup"])
+def test_soundcloud_share_without_original_explains_failure_only_in_private(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, chat_type: str
+) -> None:
+    text = (
+        "Listen to Test Track by ✮Artist✮ on #SoundCloud\n"
+        "https://on.soundcloud.com/AbCdE1234567890xyz"
+    )
+    repository = FakeRepository()
+    repository.mark_media_request_failed = Mock()
+    sender = FakeSender([])
+    app = build_app(
+        monkeypatch,
+        DownloaderRegistry([SoundCloudDownloader()]),
+        MediaFetchService(repository, tmp_path),
+        sender,
+    )
+    chat = FakeChat()
+    chat.type = chat_type
+    with (
+        patch.object(soundcloud, "HTTPSConnection") as connection,
+        patch.object(soundcloud.yt_dlp.YoutubeDL, "extract_info") as extract,
+    ):
+        redirect = (
+            connection.return_value.getresponse.return_value.__enter__.return_value
+        )
+        redirect.status = 302
+        canonical = "https://soundcloud.com/artist-123/test-track"
+        redirect.getheader.return_value = f"{canonical}?ref=clipboard&p=a"
+        extract.return_value = {"id": "1234", "formats": []}
+        asyncio.run(app._message_handler(FakeUpdate(text, chat), object()))
+
+    assert extract.call_args.args[0] == canonical
+    assert repository.mark_media_request_failed.call_args.args[:2] == (
+        100,
+        "unsupported",
+    )
+    assert repository.delivered_request_ids == []
+    assert sender.media_items == []
+    if chat_type == "private":
+        assert len(chat.sent_messages) == 1
+        assert "Download file" in chat.sent_messages[0]
+    else:
+        assert chat.sent_messages == []
 
 
 @pytest.mark.parametrize(

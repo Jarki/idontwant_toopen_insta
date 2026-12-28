@@ -7,6 +7,7 @@ import functools
 import logging
 
 from telegram import Update
+from telegram.constants import ChatType
 from telegram.error import BadRequest, TimedOut
 from telegram.ext import (
     Application,
@@ -708,19 +709,25 @@ class IgReelDownloaderApp:
                 request_ids_by_media_object[media_id].append(request_id)
 
         if not media_items:
+            chat = update.effective_chat
+            if (
+                len(fetch_results) == 1
+                and (notice := fetch_results[0].user_notice)
+                and chat is not None
+                and chat.type == ChatType.PRIVATE
+            ):
+                await chat.send_message(notice)
             return
 
-        if media_items:
-            summaries = [
-                f"{m.provider}:{m.media_kind} ({_duration_summary(m)})"
-                for m in media_items
-            ]
-            logger.info(
-                "Delivering %d media item(s) to user %s: %s",
-                len(media_items),
-                sender_id,
-                summaries,
-            )
+        summaries = [
+            f"{m.provider}:{m.media_kind} ({_duration_summary(m)})" for m in media_items
+        ]
+        logger.info(
+            "Delivering %d media item(s) to user %s: %s",
+            len(media_items),
+            sender_id,
+            summaries,
+        )
 
         rendered_items = []
         for media in media_items:
