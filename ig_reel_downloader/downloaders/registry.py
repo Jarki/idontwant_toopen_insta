@@ -16,6 +16,9 @@ class DownloaderRegistry:
     def __init__(self, downloaders: Sequence[Downloader]) -> None:
         self._downloaders = list(downloaders)
 
+    def has_provider(self, provider: str) -> bool:
+        return any(downloader.provider == provider for downloader in self._downloaders)
+
     def extract_candidates(self, text: str) -> list[UrlCandidate]:
         candidates: list[_Candidate] = []
         for index, downloader in enumerate(self._downloaders):

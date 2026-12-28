@@ -140,7 +140,7 @@ For each text message:
    - An invalid stored ID falls back to uploading the local file and refreshes the stored ID.
    - Each post retains its own caption rather than being flattened into a media group with unrelated posts.
    - Requests are marked delivered only after Telegram confirms the send.
-7. Failures are logged and recorded without interrupting successful items from the same message. For a single SoundCloud track in a private chat, the bot explains when the original is unavailable or known to exceed the upload limit. Other download, rendering, and upload-timeout failures remain silent.
+7. Download, rendering, and upload-timeout failures remain silent in Telegram while ordinary logging and request outcome persistence continue. Successful items from the same message are still delivered.
 
 ### Quiet-skip behavior
 
@@ -158,9 +158,18 @@ Downloader interfaces live in `downloaders/base.py`:
 
 `downloaders/x.py` supports X and legacy Twitter status URLs. Video format selection chooses the best format whose exact or estimated size is at most 100 MB, and downloads proceed only when the selected-format metadata reports that size; runtime progress and final-file checks provide defense in depth. X extraction uses Chrome-compatible networking. For posts without video, the downloader uses page metadata when available and recovers text and photos from structured X metadata when the page does not provide them. It reuses the initial lookup if anonymous, or makes a separate anonymous lookup if the initial lookup used X account cookies, so shared photo and text results do not depend on the bot's account access. Photo downloads use an exact X CDN allowlist and a 20 MiB streaming limit. Text-only posts are cached without assets and sent as Telegram text messages.
 
-SoundCloud direct and short links resolve to `soundcloud:track:<numeric-id>`.
-Only the creator-enabled original is downloaded, without transcoding or a
-stream fallback. Tracks over Telegram's 50 MB upload limit are skipped.
+SoundCloud direct and short links resolve to `soundcloud:track:<numeric-id>`
+for creator-enabled originals, downloaded without transcoding. An unavailable
+original or known size over Telegram's 50 MB limit resolves instead to
+`soundcloud:stream:<numeric-id>`, a metadata-only player card. This separate
+identity prevents a card from hiding a newly available download. A delivered
+card counts as a delivery, not evidence of playback.
+
+Private chats launch the static `player/` Mini App on GitHub Pages. Group
+buttons deep-link to the bot's private `/start sc_<id>` handler. The page
+discards Telegram launch data and embeds SoundCloud's official widget with
+only the numeric track ID. Neither audio nor Telegram credentials pass through
+a player backend. Pages publishes independently of the Pi deployment.
 
 `downloaders/instagram.py` contains the Instagram Reel and Post `yt-dlp` integration:
 

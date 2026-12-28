@@ -8,6 +8,7 @@ from .providers import (
     InstagramMediaRenderer,
     RedditMediaRenderer,
     SoundCloudMediaRenderer,
+    SoundCloudStreamRenderer,
     TikTokMediaRenderer,
     XMediaRenderer,
     YouTubeMediaRenderer,
@@ -33,11 +34,16 @@ class RendererRegistry:
         return self._renderers.get((provider, media_kind), self._default)
 
     def render(self, media: MediaItem, constraints: RenderConstraints) -> RenderedItem:
-        if not media.assets and media.metadata.get("text_only") is not True:
+        rendered = self.get(media.provider, media.media_kind).render(media, constraints)
+        if (
+            not media.assets
+            and rendered.player is None
+            and media.metadata.get("text_only") is not True
+        ):
             raise UnsupportedMediaError(
                 "media has neither attachments nor text content"
             )
-        return self.get(media.provider, media.media_kind).render(media, constraints)
+        return rendered
 
 
 def default_renderer_registry() -> RendererRegistry:
@@ -50,6 +56,7 @@ def default_renderer_registry() -> RendererRegistry:
     registry.register("tiktok", "photo", tiktok)
     registry.register("reddit", "post", RedditMediaRenderer())
     registry.register("soundcloud", "track", SoundCloudMediaRenderer())
+    registry.register("soundcloud", "stream", SoundCloudStreamRenderer())
     registry.register("x", "post", XMediaRenderer())
     youtube = YouTubeMediaRenderer()
     registry.register("youtube", "short", youtube)

@@ -189,6 +189,53 @@ def test_soundcloud_upload_and_file_id_reuse(
     assert cached.parameters[field] == "new-id"
 
 
+@pytest.mark.parametrize("chat_type", ["private", "supergroup"])
+@pytest.mark.parametrize("artwork", ["available", "missing", "unreachable"])
+def test_soundcloud_stream_card_keeps_playback_button_without_artwork(
+    chat_type: str,
+    artwork: str,
+) -> None:
+    media = make_media("unused", assets=[], description=None, title="Test Track")
+    media.provider = "soundcloud"
+    media.media_kind = "stream"
+    media.provider_item_id = "1234"
+    media.metadata = {"uploader": "Artist"}
+    if artwork != "missing":
+        media.metadata["artwork_url"] = "https://i1.sndcdn.com/artworks-test.jpg"
+    chat = FakeChat()
+    chat.type = chat_type
+    chat.get_bot = lambda: SimpleNamespace(username="test_bot")
+    chat.send_photo = AsyncMock()
+    chat.send_message = AsyncMock()
+    if artwork == "unreachable":
+        chat.send_photo.side_effect = BadRequest("failed to get HTTP URL content")
+
+    (result,) = asyncio.run(
+        _send_media(TelegramMediaSender(120, 30), FakeUpdate(chat), [media])
+    )
+
+    assert result.sent and not result.telegram_file_ids
+    if artwork == "available":
+        chat.send_message.assert_not_awaited()
+        call = chat.send_photo.await_args
+        assert call.args[0] == media.metadata["artwork_url"]
+        assert call.kwargs["caption"] == "Test Track\n\nArtist"
+    else:
+        call = chat.send_message.await_args
+        assert call.args[0] == "Test Track\n\nArtist"
+    button = call.kwargs["reply_markup"].inline_keyboard[0][0]
+    if chat_type == "private":
+        assert button.text == "Play in Telegram"
+        assert (
+            button.web_app.url
+            == "https://jarki.github.io/idontwant_toopen_insta/?track=1234"
+        )
+        assert button.url is None
+    else:
+        assert button.url == "https://t.me/test_bot?start=sc_1234"
+        assert button.web_app is None
+
+
 def test_sender_rejects_audio_in_photo_group() -> None:
     media = make_media(
         "unused",

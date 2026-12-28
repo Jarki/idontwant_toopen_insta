@@ -60,7 +60,6 @@ class ResolveResult:
     request: ResolvedMediaRequest | None
     skipped: bool = False
     failure_reason: DownloadFailureReason | None = None
-    user_notice: str | None = None
 
 
 @dataclass(frozen=True)

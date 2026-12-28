@@ -83,6 +83,42 @@ def _resolve_share(url: str) -> str | None:
         connection.close()
 
 
+def _stream_card(request: ResolvedMediaRequest, info: dict[str, Any]) -> MediaItem:
+    ref = request.provider_item_ref
+    metadata = normalize_provider_metadata(
+        info, strings=("uploader", "artist"), string_lists=("artists",)
+    )
+    if artists := metadata.pop("artists", None):
+        metadata["artist"] = ", ".join(artists)
+    # The unprocessed SoundCloud extractor returns multiple sizes, not a
+    # selected thumbnail. Only send public SoundCloud artwork to Telegram.
+    best_width = -1
+    for image in info.get("thumbnails") or ():
+        url = image.get("url")
+        width = image.get("width") or 0
+        if (
+            width > best_width
+            and isinstance(url, str)
+            and re.fullmatch(r"https://i[0-9]+\.sndcdn\.com/[\w.-]+", url)
+        ):
+            metadata["artwork_url"] = url
+            best_width = width
+    now = datetime.now()
+    return MediaItem(
+        id=ref.media_id,
+        provider=ref.provider,
+        media_kind=ref.media_kind,
+        provider_item_id=ref.provider_item_id,
+        original_url=request.url,
+        title=info.get("track") or info.get("title") or "SoundCloud track",
+        description=None,
+        metadata=metadata,
+        assets=[],
+        created_at=now,
+        updated_at=now,
+    )
+
+
 def _failure_reason(error: DownloadError) -> DownloadFailureReason:
     message = str(error).lower()
     if (
@@ -155,31 +191,21 @@ class SoundCloudDownloader:
             ),
             None,
         )
-        if not track_id.isdecimal():
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", track_id):
             return ResolveResult(request=None, failure_reason="unsupported")
-        if not original:
-            return ResolveResult(
-                request=None,
-                failure_reason="unsupported",
-                user_notice=(
-                    "The original file isn't available to download from SoundCloud. "
-                    "Try a track with “Download file” enabled."
-                ),
-            )
-        if (original.get("filesize") or 0) > FileSizeLimit.FILESIZE_UPLOAD:
-            return ResolveResult(
-                request=None,
-                failure_reason="unsupported",
-                user_notice="The original SoundCloud file exceeds Telegram's 50 MB upload limit.",
-            )
+        # Separate identities keep a stream card from masking a later original.
+        kind = (
+            self.media_kind
+            if original
+            and (original.get("filesize") or 0) <= FileSizeLimit.FILESIZE_UPLOAD
+            else "stream"
+        )
         return ResolveResult(
             request=ResolvedMediaRequest(
                 url=url,
                 normalized_url=url,
                 downloader=self,
-                provider_item_ref=ProviderItemRef(
-                    self.provider, self.media_kind, track_id
-                ),
+                provider_item_ref=ProviderItemRef(self.provider, kind, track_id),
                 info=info,
             )
         )
@@ -190,6 +216,8 @@ class SoundCloudDownloader:
         ref = request.provider_item_ref
         if request.info is None:
             return MediaDownloadResult(media=None, failure_reason="unsupported")
+        if ref.media_kind == "stream":
+            return MediaDownloadResult(media=_stream_card(request, request.info))
         options = build_download_ytdlp_options(
             output_dir=context.output_dir,
             cookie_filepath=self.cookie_filepath,

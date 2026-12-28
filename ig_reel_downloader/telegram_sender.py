@@ -6,9 +6,19 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from telegram import Chat, InputMediaPhoto, InputMediaVideo, Message, Update
-from telegram.constants import MediaGroupLimit, MessageLimit
+from telegram import (
+    Chat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    InputMediaVideo,
+    Message,
+    Update,
+    WebAppInfo,
+)
+from telegram.constants import ChatType, MediaGroupLimit, MessageLimit
 from telegram.error import BadRequest, TimedOut
+from telegram.helpers import create_deep_linked_url
 
 from ig_reel_downloader.downloaders.base import DownloadFailureReason
 from ig_reel_downloader.renderers import RenderConstraints, RenderedItem
@@ -19,6 +29,24 @@ TELEGRAM_RENDER_CONSTRAINTS = RenderConstraints(
     standalone_text_max_length=MessageLimit.MAX_TEXT_LENGTH,
     attachment_caption_max_length=MessageLimit.CAPTION_LENGTH,
 )
+
+
+SOUNDCLOUD_PLAYER_URL = "https://jarki.github.io/idontwant_toopen_insta/"
+
+
+def soundcloud_keyboard(chat: Chat, track_id: str) -> InlineKeyboardMarkup:
+    if chat.type == ChatType.PRIVATE:
+        button = InlineKeyboardButton(
+            "Play in Telegram",
+            web_app=WebAppInfo(f"{SOUNDCLOUD_PLAYER_URL}?track={track_id}"),
+        )
+    else:
+        # Telegram rejects web_app inline buttons outside private bot chats.
+        button = InlineKeyboardButton(
+            "Open player in private chat",
+            url=create_deep_linked_url(chat.get_bot().username, f"sc_{track_id}"),
+        )
+    return InlineKeyboardMarkup([[button]])
 
 
 @dataclass(frozen=True)
@@ -92,6 +120,31 @@ class TelegramMediaSender:
         chat: Chat,
         rendered: RenderedItem,
     ) -> MediaRenderResult:
+        if rendered.player is not None:
+            keyboard = soundcloud_keyboard(chat, rendered.player.track_id)
+            if rendered.player.artwork_url:
+                try:
+                    await chat.send_photo(
+                        rendered.player.artwork_url,
+                        caption=rendered.text,
+                        reply_markup=keyboard,
+                        write_timeout=self.telegram_media_write_timeout,
+                        read_timeout=self.telegram_read_timeout,
+                    )
+                except BadRequest:
+                    logger.warning(
+                        "Could not send SoundCloud artwork; sending text card"
+                    )
+                else:
+                    return MediaRenderResult(media=rendered.source, sent=True)
+            await chat.send_message(
+                rendered.text,
+                reply_markup=keyboard,
+                write_timeout=self.telegram_media_write_timeout,
+                read_timeout=self.telegram_read_timeout,
+            )
+            return MediaRenderResult(media=rendered.source, sent=True)
+
         if not rendered.attachments:
             await chat.send_message(
                 rendered.text,
@@ -235,7 +288,7 @@ class TelegramMediaSender:
 def _validate_rendered_item(rendered: RenderedItem) -> None:
     maximum = (
         MessageLimit.CAPTION_LENGTH
-        if rendered.attachments
+        if rendered.attachments or rendered.player is not None
         else MessageLimit.MAX_TEXT_LENGTH
     )
     if not rendered.text and not rendered.attachments:

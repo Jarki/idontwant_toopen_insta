@@ -165,16 +165,47 @@ def test_original_audio_and_metadata_from_direct_and_share_links(
         {"size": FileSizeLimit.FILESIZE_UPLOAD + 1},
     ],
 )
-def test_unavailable_or_oversized_original_does_not_fall_back_to_stream(
-    track: dict, changes: dict
+def test_unavailable_or_oversized_original_returns_card_without_downloading_audio(
+    track: dict, changes: dict, tmp_path: Path
 ) -> None:
     track.update(changes)
     downloader = SoundCloudDownloader()
     result = downloader.resolve(downloader.extract_candidates(TRACK_URL)[0])
+    assert result.request is not None
+    assert result.request.provider_item_ref.media_id == "soundcloud:stream:1234"
+    card = downloader.download(result.request, DownloadContext(tmp_path)).media
+    assert card is not None
+    assert card.title == "Test Track"
+    assert card.metadata == {"artist": "Test Artist", "uploader": "Label"}
+    assert card.assets == []
+    assert not any(tmp_path.iterdir())
+
+
+def test_card_picks_largest_soundcloud_artwork_only(
+    track: dict, tmp_path: Path
+) -> None:
+    track["downloadable"] = False
+    downloader = SoundCloudDownloader()
+    request = downloader.resolve(downloader.extract_candidates(TRACK_URL)[0]).request
+    request.info["thumbnails"] = [
+        {"url": "https://i1.sndcdn.com.evil.example/fake.jpg", "width": 1024},
+        {"url": "https://i1.sndcdn.com/artworks-123-t500x500.jpg", "width": 500},
+        {"url": "https://i1.sndcdn.com/artworks-123-small.jpg", "width": 100},
+    ]
+    card = downloader.download(request, DownloadContext(tmp_path)).media
+    assert (
+        card.metadata["artwork_url"]
+        == "https://i1.sndcdn.com/artworks-123-t500x500.jpg"
+    )
+
+
+@pytest.mark.parametrize("track_id", ["0", "12?url=bad", "123/abc", "1" * 20])
+def test_invalid_widget_id_is_rejected(track: dict, track_id: str) -> None:
+    track.update(id=track_id, downloadable=False)
+    downloader = SoundCloudDownloader()
+    result = downloader.resolve(downloader.extract_candidates(TRACK_URL)[0])
     assert result.request is None
     assert result.failure_reason == "unsupported"
-    assert result.user_notice is not None
-    assert ("50 MB" if "size" in changes else "Download file") in result.user_notice
 
 
 def test_rate_limit_is_reported_as_blocked(monkeypatch: pytest.MonkeyPatch) -> None:

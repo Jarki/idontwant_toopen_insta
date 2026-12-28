@@ -12,7 +12,14 @@ class RenderConstraints:
 
 
 @dataclass(frozen=True)
+class SoundCloudPlayer:
+    track_id: str
+    artwork_url: str | None
+
+
+@dataclass(frozen=True)
 class RenderedItem:
     source: MediaItem
     text: str
     attachments: tuple[MediaAsset, ...]
+    player: SoundCloudPlayer | None = None

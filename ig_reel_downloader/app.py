@@ -7,7 +7,6 @@ import functools
 import logging
 
 from telegram import Update
-from telegram.constants import ChatType
 from telegram.error import BadRequest, TimedOut
 from telegram.ext import (
     Application,
@@ -33,6 +32,7 @@ from .telegram_sender import (
     MediaRenderResult,
     MediaRenderTimedOut,
     TelegramMediaSender,
+    soundcloud_keyboard,
 )
 
 logger = logging.getLogger(__name__)
@@ -114,6 +114,14 @@ class IgReelDownloaderApp:
             MessageHandler(
                 filters.Regex(r"^/add-judgmental(?:@\w+)?(?:\s|$)"),
                 self._add_judgmental_handler,
+            )
+        )
+        self.app.add_handler(
+            CommandHandler(
+                "start",
+                self._soundcloud_start_handler,
+                filters=filters.ChatType.PRIVATE
+                & filters.Regex(r"^/start(?:@\w+)? sc_[1-9][0-9]{0,18}$"),
             )
         )
         self.app.add_handler(CommandHandler("stats", self._stats_handler))
@@ -445,6 +453,21 @@ class IgReelDownloaderApp:
             requests,
         )
 
+    async def _soundcloud_start_handler(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        chat = update.effective_chat
+        if (
+            chat is None
+            or not context.args
+            or not self.registry.has_provider("soundcloud")
+        ):
+            return
+        track_id = context.args[0].removeprefix("sc_")
+        await chat.send_message(
+            "SoundCloud player", reply_markup=soundcloud_keyboard(chat, track_id)
+        )
+
     async def _stats_handler(
         self,
         update: Update,
@@ -709,14 +732,6 @@ class IgReelDownloaderApp:
                 request_ids_by_media_object[media_id].append(request_id)
 
         if not media_items:
-            chat = update.effective_chat
-            if (
-                len(fetch_results) == 1
-                and (notice := fetch_results[0].user_notice)
-                and chat is not None
-                and chat.type == ChatType.PRIVATE
-            ):
-                await chat.send_message(notice)
             return
 
         summaries = [

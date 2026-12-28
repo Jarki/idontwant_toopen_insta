@@ -11,7 +11,7 @@ import urllib.error
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -1953,16 +1953,16 @@ def test_message_handler_records_and_processes_userless_request(
     assert sender.media_items == [[media]]
 
 
-@pytest.mark.parametrize("chat_type", ["private", "supergroup"])
-def test_soundcloud_share_without_original_explains_failure_only_in_private(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, chat_type: str
+def test_soundcloud_share_without_original_delivers_stream_card(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     text = (
         "Listen to Test Track by ✮Artist✮ on #SoundCloud\n"
         "https://on.soundcloud.com/AbCdE1234567890xyz"
     )
     repository = FakeRepository()
-    repository.mark_media_request_failed = Mock()
+    repository.get_media_by_provider_item = Mock(return_value=None)
+    repository.insert_media_for_request = Mock()
     sender = FakeSender([])
     app = build_app(
         monkeypatch,
@@ -1971,7 +1971,6 @@ def test_soundcloud_share_without_original_explains_failure_only_in_private(
         sender,
     )
     chat = FakeChat()
-    chat.type = chat_type
     with (
         patch.object(soundcloud, "HTTPSConnection") as connection,
         patch.object(soundcloud.yt_dlp.YoutubeDL, "extract_info") as extract,
@@ -1982,21 +1981,37 @@ def test_soundcloud_share_without_original_explains_failure_only_in_private(
         redirect.status = 302
         canonical = "https://soundcloud.com/artist-123/test-track"
         redirect.getheader.return_value = f"{canonical}?ref=clipboard&p=a"
-        extract.return_value = {"id": "1234", "formats": []}
+        extract.return_value = {"id": "1234", "title": "Test Track", "formats": []}
         asyncio.run(app._message_handler(FakeUpdate(text, chat), object()))
 
     assert extract.call_args.args[0] == canonical
-    assert repository.mark_media_request_failed.call_args.args[:2] == (
-        100,
-        "unsupported",
+    [[card]] = sender.media_items
+    assert card.id == "soundcloud:stream:1234"
+    assert card.title == "Test Track"
+    repository.insert_media_for_request.assert_called_once_with(100, card)
+    assert repository.delivered_request_ids == [100]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_soundcloud_group_deep_link_opens_private_player_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    registry = DownloaderRegistry([SoundCloudDownloader()] if enabled else [])
+    app = build_app(monkeypatch, registry, FakeFetchService({}, []), FakeSender([]))
+    chat = FakeChat()
+    chat.type = "private"
+    chat.send_message = AsyncMock()
+    update = FakeUpdate("/start sc_1234", chat)
+
+    asyncio.run(
+        app._soundcloud_start_handler(update, SimpleNamespace(args=["sc_1234"]))
     )
-    assert repository.delivered_request_ids == []
-    assert sender.media_items == []
-    if chat_type == "private":
-        assert len(chat.sent_messages) == 1
-        assert "Download file" in chat.sent_messages[0]
-    else:
-        assert chat.sent_messages == []
+
+    if not enabled:
+        chat.send_message.assert_not_awaited()
+        return
+    keyboard = chat.send_message.await_args.kwargs["reply_markup"]
+    assert keyboard.inline_keyboard[0][0].web_app.url.endswith("/?track=1234")
 
 
 @pytest.mark.parametrize(
