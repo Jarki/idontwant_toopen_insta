@@ -43,6 +43,11 @@ on:
         required: true
         default: true
         type: boolean
+      enable_soundcloud:
+        description: "Enable SoundCloud downloader"
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -232,6 +237,7 @@ jobs:
           REDDIT_DOWNLOADER_ENABLED: ${{ inputs.enable_reddit }}
           X_DOWNLOADER_ENABLED: ${{ inputs.enable_x }}
           YOUTUBE_DOWNLOADER_ENABLED: ${{ inputs.enable_youtube }}
+          SOUNDCLOUD_DOWNLOADER_ENABLED: ${{ inputs.enable_soundcloud }}
         run: |
           set -euo pipefail
           deploy_dir="${HOME}/deploy/ig-reel-downloader-prod"

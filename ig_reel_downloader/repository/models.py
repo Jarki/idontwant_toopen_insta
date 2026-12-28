@@ -3,7 +3,7 @@ from typing import Any, Literal
 
 import pydantic
 
-AssetType = Literal["video", "image"]
+AssetType = Literal["video", "image", "audio"]
 DownloadFailureReason = Literal["auth", "blocked", "unsupported", "unknown"]
 
 

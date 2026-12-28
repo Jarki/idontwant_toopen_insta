@@ -3,6 +3,8 @@ from .models import RenderConstraints, RenderedItem
 from .providers import (
     InstagramMediaRenderer,
     RedditMediaRenderer,
+    SoundCloudMediaRenderer,
+    SoundCloudStreamRenderer,
     TikTokMediaRenderer,
     XMediaRenderer,
     YouTubeMediaRenderer,
@@ -17,6 +19,8 @@ __all__ = [
     "RenderConstraints",
     "RenderedItem",
     "RendererRegistry",
+    "SoundCloudMediaRenderer",
+    "SoundCloudStreamRenderer",
     "TikTokMediaRenderer",
     "UnsupportedMediaError",
     "XMediaRenderer",

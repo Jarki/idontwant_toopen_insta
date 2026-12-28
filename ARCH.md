@@ -7,7 +7,7 @@ _Last reviewed: 2026-09-08_
 `ig-reel-downloader` is a small Telegram bot that lets users send supported social media links and receive the downloaded media back in Telegram. The app is implemented as a Python package with a single runtime process:
 
 - `python-telegram-bot` handles Telegram long-polling and message delivery.
-- `yt-dlp` extracts metadata and downloads media files for Instagram, TikTok, Reddit, X, and YouTube.
+- `yt-dlp` extracts metadata and downloads media files for Instagram, TikTok, Reddit, X, YouTube, and SoundCloud.
 - PostgreSQL stores Telegram users and detected link requests, caches generic media metadata and local file paths, and records failed download attempts.
 - Alembic manages database schema creation and migrations.
 - Docker Compose runs PostgreSQL and a bootstrap service for role provisioning, then applies migrations in a one-shot container before starting the bot with persistent `output/` and `assets/` mounts.
@@ -64,6 +64,7 @@ TelegramMediaSender
 │   │   ├── reddit.py            # Reddit post/share links, video, images, and galleries
 │   │   ├── x.py                 # X/Twitter text, photo, and video downloader
 │   │   ├── youtube.py           # YouTube Shorts and video downloader with duration gate
+│   │   ├── soundcloud.py        # SoundCloud track links and original audio downloads
 │   │   ├── yt_dlp_support.py    # Shared yt-dlp options and asset mapping
 │   │   └── registry.py          # URL candidate extraction, overlap handling, deduplication
 │   └── repository/
@@ -134,6 +135,7 @@ For each text message:
    - Provider renderers conditionally format the normalized metadata available for Instagram, TikTok, Reddit, X, and YouTube. Reddit uses the `⬆️` indicator, while Instagram views are shown only for items containing video.
    - The app passes rendered items to `TelegramMediaSender`; the sender has no renderer dependency. It enforces the Telegram library's message, caption, and media-group limits and validates attachment output before making API calls.
    - Text-only posts use `chat.send_message(...)`; one photo or video uses its matching single-media method; each multi-asset post is independently split into valid media groups of at most ten.
+   - SoundCloud tracks use `send_audio` for MP3/M4A and `send_document` for other original formats. Both support Telegram file ID reuse.
    - Assets with a stored Telegram `file_id` are sent by ID, avoiding another upload. Assets without an ID are uploaded from their local path and returned IDs are persisted for later cache hits.
    - An invalid stored ID falls back to uploading the local file and refreshes the stored ID.
    - Each post retains its own caption rather than being flattened into a media group with unrelated posts.
@@ -155,6 +157,19 @@ Downloader interfaces live in `downloaders/base.py`:
 `downloaders/reddit.py` supports canonical Reddit post URLs and `/r/<subreddit>/s/<token>` share links. Share links are followed to obtain the stable Reddit post ID used by the generic cache. Reddit-hosted videos are downloaded with `yt-dlp`; direct images, image galleries, and Reddit-hosted link previews are downloaded as image assets. Video and audio streams are merged by `ffmpeg` in the application image. Text-only posts are cached without assets and sent as Telegram text messages without fetching a preview image. Public age-marked posts generally work anonymously; private or quarantined communities use the same optional `assets/cookies.txt` browser-cookie file as other providers.
 
 `downloaders/x.py` supports X and legacy Twitter status URLs. Video format selection chooses the best format whose exact or estimated size is at most 100 MB, and downloads proceed only when the selected-format metadata reports that size; runtime progress and final-file checks provide defense in depth. X extraction uses Chrome-compatible networking. For posts without video, the downloader uses page metadata when available and recovers text and photos from structured X metadata when the page does not provide them. It reuses the initial lookup if anonymous, or makes a separate anonymous lookup if the initial lookup used X account cookies, so shared photo and text results do not depend on the bot's account access. Photo downloads use an exact X CDN allowlist and a 20 MiB streaming limit. Text-only posts are cached without assets and sent as Telegram text messages.
+
+SoundCloud direct and short links resolve to `soundcloud:track:<numeric-id>`
+for creator-enabled originals, downloaded without transcoding. An unavailable
+original or known size over Telegram's 50 MB limit resolves instead to
+`soundcloud:stream:<numeric-id>`, a metadata-only player card. This separate
+identity prevents a card from hiding a newly available download. A delivered
+card counts as a delivery, not evidence of playback.
+
+Private chats launch the static `player/` Mini App on GitHub Pages. Group
+buttons deep-link to the bot's private `/start sc_<id>` handler. The page
+discards Telegram launch data and embeds SoundCloud's official widget with
+only the numeric track ID. Neither audio nor Telegram credentials pass through
+a player backend. Pages publishes independently of the Pi deployment.
 
 `downloaders/instagram.py` contains the Instagram Reel and Post `yt-dlp` integration:
 
@@ -294,6 +309,7 @@ The documented environment variables are:
 | `REDDIT_DOWNLOADER_ENABLED` | no | `true` | Register the Reddit downloader. |
 | `X_DOWNLOADER_ENABLED` | no | `true` | Register the X downloader. |
 | `YOUTUBE_DOWNLOADER_ENABLED` | no | `true` | Register the YouTube downloader. |
+| `SOUNDCLOUD_DOWNLOADER_ENABLED` | no | `true` | Register the SoundCloud track downloader. |
 | `ERROR_LEDGER_ENABLED` | no | `true` | Enable the bot's direct bounded ledger reporter. |
 | `APP_RELEASE` | yes* | none | Immutable image/commit identifier attached to occurrences. |
 | `ERROR_REPORTER_QUEUE_SIZE` | no | `256` | Bounded queue size (1-256). |

@@ -11,20 +11,23 @@ import urllib.error
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from ig_reel_downloader import app as app_module
 from ig_reel_downloader.downloaders import (
     DownloadContext,
+    DownloaderRegistry,
     DownloadFailureReason,
     MediaDownloadResult,
     ProviderItemRef,
     ResolvedMediaRequest,
     ResolveResult,
+    SoundCloudDownloader,
     UrlCandidate,
     instagram as instagram_module,
+    soundcloud,
 )
 from ig_reel_downloader.media_fetch import MediaFetchResult, MediaFetchService
 from ig_reel_downloader.renderers import (
@@ -1831,12 +1834,13 @@ def test_stats_command_shows_request_outcome_breakdown(
 ) -> None:
     repository = FakeRepository()
     repository.user_stats = ChatUserStats(
-        requested=6,
-        delivered=3,
+        requested=7,
+        delivered=4,
         delivery_failed=1,
         download_failed=2,
         delivered_by_type=[
             MediaTypeCount(provider="instagram", media_kind="reel", count=2),
+            MediaTypeCount(provider="soundcloud", media_kind="track", count=1),
             MediaTypeCount(provider="tiktok", media_kind="video", count=1),
         ],
     )
@@ -1852,11 +1856,12 @@ def test_stats_command_shows_request_outcome_breakdown(
         "\n"
         "🎞️ Delivered by type\n"
         "• Instagram reel: 2\n"
+        "• SoundCloud track: 1\n"
         "• TikTok video: 1\n"
         "\n"
         "📈 Request outcomes\n"
-        "📨 Requested: 6\n"
-        "✅ Delivered: 3\n"
+        "📨 Requested: 7\n"
+        "✅ Delivered: 4\n"
         "⚠️ Failed delivery: 1\n"
         "❌ Failed download: 2"
     ]
@@ -1946,6 +1951,67 @@ def test_message_handler_records_and_processes_userless_request(
     assert fetch_service.repository.inserted_requests[0].telegram_user_id is None
     assert fetch_service.media_request_ids == [100]
     assert sender.media_items == [[media]]
+
+
+def test_soundcloud_share_without_original_delivers_stream_card(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    text = (
+        "Listen to Test Track by ✮Artist✮ on #SoundCloud\n"
+        "https://on.soundcloud.com/AbCdE1234567890xyz"
+    )
+    repository = FakeRepository()
+    repository.get_media_by_provider_item = Mock(return_value=None)
+    repository.insert_media_for_request = Mock()
+    sender = FakeSender([])
+    app = build_app(
+        monkeypatch,
+        DownloaderRegistry([SoundCloudDownloader()]),
+        MediaFetchService(repository, tmp_path),
+        sender,
+    )
+    chat = FakeChat()
+    with (
+        patch.object(soundcloud, "HTTPSConnection") as connection,
+        patch.object(soundcloud.yt_dlp.YoutubeDL, "extract_info") as extract,
+    ):
+        redirect = (
+            connection.return_value.getresponse.return_value.__enter__.return_value
+        )
+        redirect.status = 302
+        canonical = "https://soundcloud.com/artist-123/test-track"
+        redirect.getheader.return_value = f"{canonical}?ref=clipboard&p=a"
+        extract.return_value = {"id": "1234", "title": "Test Track", "formats": []}
+        asyncio.run(app._message_handler(FakeUpdate(text, chat), object()))
+
+    assert extract.call_args.args[0] == canonical
+    [[card]] = sender.media_items
+    assert card.id == "soundcloud:stream:1234"
+    assert card.title == "Test Track"
+    repository.insert_media_for_request.assert_called_once_with(100, card)
+    assert repository.delivered_request_ids == [100]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_soundcloud_group_deep_link_opens_private_player_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    registry = DownloaderRegistry([SoundCloudDownloader()] if enabled else [])
+    app = build_app(monkeypatch, registry, FakeFetchService({}, []), FakeSender([]))
+    chat = FakeChat()
+    chat.type = "private"
+    chat.send_message = AsyncMock()
+    update = FakeUpdate("/start sc_1234", chat)
+
+    asyncio.run(
+        app._soundcloud_start_handler(update, SimpleNamespace(args=["sc_1234"]))
+    )
+
+    if not enabled:
+        chat.send_message.assert_not_awaited()
+        return
+    keyboard = chat.send_message.await_args.kwargs["reply_markup"]
+    assert keyboard.inline_keyboard[0][0].web_app.url.endswith("/?track=1234")
 
 
 @pytest.mark.parametrize(

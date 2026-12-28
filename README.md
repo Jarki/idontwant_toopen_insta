@@ -1,6 +1,6 @@
 # Instagram Reel Downloader
 
-This is a Telegram bot that downloads videos and photo posts from supported social links.
+This Telegram bot downloads videos, photo posts, and music from supported social links.
 
 ## Installation
 
@@ -50,10 +50,25 @@ Send a supported link to the bot and it will download the media when supported:
 - X (formerly Twitter) posts, including text, photos, and video
 - YouTube Shorts
 - Normal YouTube videos under 60 seconds
+- SoundCloud tracks, with original downloads when available and an in-Telegram player otherwise
 
 X videos larger than 100 MB, or whose size cannot be determined, are rejected before download.
 
 TikTok photos are sent individually or as albums, without background music.
+
+For music, send a single `https://soundcloud.com/artist/track` link or an
+`https://on.soundcloud.com/…` share link. The bot sends the original upload
+without re-encoding. MP3 and M4A play in Telegram's music player with title and
+artist; other formats such as FLAC and WAV are sent as files. SoundCloud may
+require a signed-in session for original downloads; use the optional
+`assets/cookies.txt` above. Playlists aren't supported.
+
+If SoundCloud doesn't offer an original or reports a file over Telegram's
+50 MB limit, the bot sends a track card instead. Tap **Play in Telegram**,
+then play the track in SoundCloud's embedded player. In groups, tap **Open
+player in private chat** and press Start if prompted. Telegram only allows
+inline Mini App buttons in private bot chats. SoundCloud controls streaming
+availability and quality; the bot doesn't fetch or store the stream.
 
 Usage totals are available through Telegram commands:
 
@@ -73,6 +88,7 @@ boolean environment variable:
 - `REDDIT_DOWNLOADER_ENABLED`
 - `X_DOWNLOADER_ENABLED`
 - `YOUTUBE_DOWNLOADER_ENABLED`
+- `SOUNDCLOUD_DOWNLOADER_ENABLED`
 
 Accepted values are `true`/`false`, `1`/`0`, `yes`/`no`, and `on`/`off`. When a
 downloader is disabled, the bot ignores its URLs without replying. The manually
@@ -80,6 +96,19 @@ triggered **Deploy Dev** and **Deploy Prod** GitHub Actions workflows expose an
 enabled-by-default checkbox for each downloader and pass those choices to the
 deployed bot. Deployments build the branch selected in **Use workflow from**;
 `compose_ref` can explicitly override that ref when needed.
+
+### Publishing the SoundCloud player
+
+The [player](https://jarki.github.io/idontwant_toopen_insta/) is a static
+GitHub Pages site, separate from the Pi, dashboard, and bot deployments.
+To publish a committed player update, check out `gh-pages` in a separate
+worktree and copy only the contents of `player/` into its root. Commit the
+updated static files and push `gh-pages` to trigger a Pages rebuild.
+
+Pages serves the root of `gh-pages` over HTTPS. Only `player/` belongs on
+that branch. If hosting a fork, set `SOUNDCLOUD_PLAYER_URL` in
+`ig_reel_downloader/telegram_sender.py` to your own trusted HTTPS page before
+running the bot. No BotFather Main Mini App configuration is needed.
 
 ### TikTok extractor smoke test
 

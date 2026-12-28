@@ -11,6 +11,7 @@ DOWNLOADER_ENV_NAMES = (
     "REDDIT_DOWNLOADER_ENABLED",
     "X_DOWNLOADER_ENABLED",
     "YOUTUBE_DOWNLOADER_ENABLED",
+    "SOUNDCLOUD_DOWNLOADER_ENABLED",
 )
 
 
@@ -121,6 +122,11 @@ def test_main_does_not_run_migrations(monkeypatch, tmp_path: Path) -> None:
     )
     monkeypatch.setattr(
         main_module.ig_reel_downloader.downloaders,
+        "SoundCloudDownloader",
+        FakeDownloader,
+    )
+    monkeypatch.setattr(
+        main_module.ig_reel_downloader.downloaders,
         "DownloaderRegistry",
         FakeRegistry,
     )
@@ -158,6 +164,7 @@ def test_main_does_not_run_migrations(monkeypatch, tmp_path: Path) -> None:
         "FakeDownloader",
         "FakeDownloader",
         "InstagramShareDownloader",
+        "FakeDownloader",
         "FakeDownloader",
         "FakeDownloader",
         "FakeDownloader",
@@ -212,6 +219,7 @@ def test_build_downloaders_enables_all_by_default(
         "RedditDownloader",
         "XDownloader",
         "YouTubeDownloader",
+        "SoundCloudDownloader",
     ]
 
 
@@ -243,6 +251,7 @@ def test_build_downloaders_omits_disabled_downloaders(
     monkeypatch.setenv("REDDIT_DOWNLOADER_ENABLED", "no")
     monkeypatch.setenv("X_DOWNLOADER_ENABLED", "true")
     monkeypatch.setenv("YOUTUBE_DOWNLOADER_ENABLED", "1")
+    monkeypatch.setenv("SOUNDCLOUD_DOWNLOADER_ENABLED", "false")
 
     downloaders = main_module._build_downloaders(Path("assets/cookies.txt"))
 

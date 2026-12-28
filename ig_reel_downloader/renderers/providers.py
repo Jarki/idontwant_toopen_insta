@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from ig_reel_downloader.repository.models import MediaItem
 
-from .base import BaseMediaRenderer, _metrics, optional_count
+from .base import BaseMediaRenderer, _compose_text, _metrics, optional_count
+from .models import RenderConstraints, RenderedItem, SoundCloudPlayer
 
 
 def _attribution(
@@ -74,6 +75,30 @@ class RedditMediaRenderer(BaseMediaRenderer):
         if media.metadata.get("over_18") is True:
             segments.append("🔞 NSFW")
         return segments
+
+
+class SoundCloudMediaRenderer(BaseMediaRenderer):
+    def title(self, media: MediaItem) -> str:
+        # The audio player already displays the title and performer.
+        return media.original_url
+
+
+class SoundCloudStreamRenderer:
+    def render(self, media: MediaItem, constraints: RenderConstraints) -> RenderedItem:
+        artist = media.metadata.get("artist") or media.metadata.get("uploader")
+        return RenderedItem(
+            source=media,
+            text=_compose_text(
+                media.title,
+                None,
+                [artist] if artist else [],
+                constraints.attachment_caption_max_length,
+            ),
+            attachments=(),
+            player=SoundCloudPlayer(
+                media.provider_item_id, media.metadata.get("artwork_url")
+            ),
+        )
 
 
 class XMediaRenderer(BaseMediaRenderer):

@@ -32,6 +32,7 @@ from .telegram_sender import (
     MediaRenderResult,
     MediaRenderTimedOut,
     TelegramMediaSender,
+    soundcloud_keyboard,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,9 @@ _FETCH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 
 def _duration_summary(media: models.MediaItem) -> str:
     durations = [
-        f"{a.duration_seconds or '?'}s" for a in media.assets if a.asset_type == "video"
+        f"{a.duration_seconds or '?'}s"
+        for a in media.assets
+        if a.asset_type in {"audio", "video"}
     ]
     return ", ".join(durations) if durations else "no video"
 
@@ -64,6 +67,7 @@ def _media_type_name(provider: str, media_kind: str) -> str:
     provider_names = {
         "instagram": "Instagram",
         "reddit": "Reddit",
+        "soundcloud": "SoundCloud",
         "tiktok": "TikTok",
         "x": "X",
         "youtube": "YouTube",
@@ -110,6 +114,14 @@ class IgReelDownloaderApp:
             MessageHandler(
                 filters.Regex(r"^/add-judgmental(?:@\w+)?(?:\s|$)"),
                 self._add_judgmental_handler,
+            )
+        )
+        self.app.add_handler(
+            CommandHandler(
+                "start",
+                self._soundcloud_start_handler,
+                filters=filters.ChatType.PRIVATE
+                & filters.Regex(r"^/start(?:@\w+)? sc_[1-9][0-9]{0,18}$"),
             )
         )
         self.app.add_handler(CommandHandler("stats", self._stats_handler))
@@ -441,6 +453,21 @@ class IgReelDownloaderApp:
             requests,
         )
 
+    async def _soundcloud_start_handler(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        chat = update.effective_chat
+        if (
+            chat is None
+            or not context.args
+            or not self.registry.has_provider("soundcloud")
+        ):
+            return
+        track_id = context.args[0].removeprefix("sc_")
+        await chat.send_message(
+            "SoundCloud player", reply_markup=soundcloud_keyboard(chat, track_id)
+        )
+
     async def _stats_handler(
         self,
         update: Update,
@@ -707,17 +734,15 @@ class IgReelDownloaderApp:
         if not media_items:
             return
 
-        if media_items:
-            summaries = [
-                f"{m.provider}:{m.media_kind} ({_duration_summary(m)})"
-                for m in media_items
-            ]
-            logger.info(
-                "Delivering %d media item(s) to user %s: %s",
-                len(media_items),
-                sender_id,
-                summaries,
-            )
+        summaries = [
+            f"{m.provider}:{m.media_kind} ({_duration_summary(m)})" for m in media_items
+        ]
+        logger.info(
+            "Delivering %d media item(s) to user %s: %s",
+            len(media_items),
+            sender_id,
+            summaries,
+        )
 
         rendered_items = []
         for media in media_items:
